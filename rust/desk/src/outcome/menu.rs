@@ -1462,22 +1462,29 @@ impl MenuState {
         let (updates, fresh) = if threads == 1 || cells.len() < threads {
             build_books(&cells, compiler)
         } else {
-            std::thread::scope(|scope| {
-                let mut workers = Vec::new();
-                for chunk in cells.chunks(cells.len().div_ceil(threads)) {
+            let chunks: Vec<_> = cells.chunks(cells.len().div_ceil(threads)).collect();
+            let slots: Vec<std::sync::Mutex<Option<_>>> =
+                (0..chunks.len()).map(|_| std::sync::Mutex::new(None)).collect();
+            crate::parallel::pool().scope(|scope| {
+                for (chunk, slot) in chunks.into_iter().zip(&slots) {
                     let mut local = compiler.fork();
                     let build = &build_books;
-                    workers.push(scope.spawn(move || build(chunk, &mut local)));
+                    scope.spawn(move |_| {
+                        *slot.lock().expect("menu_books slot") = Some(build(chunk, &mut local));
+                    });
                 }
-                let mut updates = Vec::with_capacity(cells.len());
-                let mut fresh = Vec::new();
-                for worker in workers {
-                    let (batch, slots) = worker.join().expect("book compiler panicked");
-                    updates.extend(batch);
-                    fresh.extend(slots);
-                }
-                (updates, fresh)
-            })
+            });
+            let mut updates = Vec::with_capacity(cells.len());
+            let mut fresh = Vec::new();
+            for slot in slots {
+                let (batch, done_slots) = slot
+                    .into_inner()
+                    .expect("menu_books slot")
+                    .expect("menu_books slot filled");
+                updates.extend(batch);
+                fresh.extend(done_slots);
+            }
+            (updates, fresh)
         };
         let compiled = fresh.len();
         let recomputed = updates.len();
@@ -1845,55 +1852,53 @@ impl Scoped {
             for &j in &layout.exposed_jobs {
                 dirty_jobs.insert(j);
             }
-            let dirty_vec: Vec<usize> = dirty_jobs.iter().copied().collect();
-            let build_dirty = |indices: &[usize]| -> Vec<(usize, books::CachedEntry)> {
-                let mut out = Vec::with_capacity(indices.len());
-                for &j in indices {
-                    let job = &layout.jobs[j];
-                    let orders = job.working.iter().map(|&i| working[i].clone()).collect();
-                    let mut local_refused = BTreeMap::new();
-                    let next_entry = match Self::scope_menu_with_factors(
-                        snapshot, bankroll, &layout::Projection { job, lowered, by_claim: &layout.factors },
-                        &markets,
-                        job.holdings.clone(), orders, &now, cut, &at, chain, &inventory,
-                        &reserved, &mut local_refused, reward_anchors, &state.worlds, &state.funding,
-                    ) {
-                        Ok((mut menu, factors)) => {
-                            cover::offer(&mut menu, &markets, &job.books, &mut local_refused);
-                            let has_baskets = !menu.alternatives.baskets().is_empty();
-                            books::CachedEntry::Menu(Arc::new(books::CachedScope {
-                                domain: menu.domain,
-                                alternatives: menu.alternatives,
-                                holdings: menu.holdings,
-                                working: menu.working,
-                                refusals: local_refused,
-                                factors,
-                                has_baskets,
-                            }))
-                        }
-                        Err(reason) => books::CachedEntry::Refused(Arc::from(format!("scope: {reason}"))),
-                    };
-                    out.push((j, next_entry));
-                }
-                out
-            };
-            let rebuilt_dirty: Vec<(usize, books::CachedEntry)> =
-                if threads > 1 && dirty_vec.len() >= parallel_threshold {
-                    let chunk_size = dirty_vec.len().div_ceil(threads);
-                    std::thread::scope(|scope| {
-                        let workers: Vec<_> = dirty_vec
-                            .chunks(chunk_size)
-                            .map(|chunk| scope.spawn(|| build_dirty(chunk)))
-                            .collect();
-                        let mut all = Vec::with_capacity(dirty_vec.len());
-                        for worker in workers {
-                            all.extend(worker.join().expect("warm dirty scope worker"));
-                        }
-                        all
-                    })
-                } else {
-                    build_dirty(&dirty_vec)
+            let profile_scopes = std::env::var_os("SEMARB_DESK_PROFILE").is_some();
+            let mut dirty_vec: Vec<usize> = dirty_jobs.iter().copied().collect();
+            // Schedule largest multi-claim scopes first so heavy WorldMdd / interval_cover
+            // builds start immediately at t=0 across all persistent workers instead of bunching
+            // on one static chunk.
+            dirty_vec.sort_unstable_by_key(|&j| (std::cmp::Reverse(layout.jobs[j].books.len()), j));
+            let rebuilt_multi = dirty_vec
+                .iter()
+                .filter(|&&j| layout.jobs[j].books.len() > 1)
+                .count();
+            let build_one_dirty = |&j: &usize| -> (usize, books::CachedEntry) {
+                let job = &layout.jobs[j];
+                let orders = job.working.iter().map(|&i| working[i].clone()).collect();
+                let mut local_refused = BTreeMap::new();
+                let next_entry = match Self::scope_menu_with_factors(
+                    snapshot, bankroll, &layout::Projection { job, lowered, by_claim: &layout.factors },
+                    &markets,
+                    job.holdings.clone(), orders, &now, cut, &at, chain, &inventory,
+                    &reserved, &mut local_refused, reward_anchors, &state.worlds, &state.funding,
+                ) {
+                    Ok((mut menu, factors)) => {
+                        cover::offer(&mut menu, &markets, &job.books, &mut local_refused);
+                        let has_baskets = !menu.alternatives.baskets().is_empty();
+                        books::CachedEntry::Menu(Arc::new(books::CachedScope {
+                            domain: menu.domain,
+                            alternatives: menu.alternatives,
+                            holdings: menu.holdings,
+                            working: menu.working,
+                            refusals: local_refused,
+                            factors,
+                            has_baskets,
+                        }))
+                    }
+                    Err(reason) => books::CachedEntry::Refused(Arc::from(format!("scope: {reason}"))),
                 };
+                (j, next_entry)
+            };
+            let t_work = profile_scopes.then(std::time::Instant::now);
+            let (rebuilt_dirty, max_worker_dur): (Vec<(usize, books::CachedEntry)>, std::time::Duration) =
+                if threads > 1 && (dirty_vec.len() >= parallel_threshold || rebuilt_multi > 1) {
+                    crate::parallel::map_steal(&dirty_vec, build_one_dirty)
+                } else {
+                    let t0 = std::time::Instant::now();
+                    let out = dirty_vec.iter().map(build_one_dirty).collect();
+                    (out, t0.elapsed())
+                };
+            let build_s = t_work.map(|s| s.elapsed().as_secs_f64());
             let mut shape_changed = false;
             for (j, next_entry) in rebuilt_dirty {
                 let job = &layout.jobs[j];
@@ -1982,24 +1987,20 @@ impl Scoped {
                 }
                 out
             };
+            let total_jobs = layout.jobs.len();
+            let t_asm = profile_scopes.then(std::time::Instant::now);
             let mut menus = Vec::with_capacity(state.warm.scopes.len());
             if threads > 1 && state.warm.scopes.len() >= parallel_threshold {
                 let chunk_size = state.warm.scopes.len().div_ceil(threads);
-                std::thread::scope(|scope| {
-                    let workers: Vec<_> = state
-                        .warm
-                        .scopes
-                        .chunks(chunk_size)
-                        .map(|chunk| scope.spawn(|| assemble(chunk)))
-                        .collect();
-                    for worker in workers {
-                        menus.extend(worker.join().expect("warm scope assembly worker"));
-                    }
-                });
+                for batch in crate::parallel::map_chunks(&state.warm.scopes, chunk_size, assemble) {
+                    menus.extend(batch);
+                }
             } else {
                 menus = assemble(&state.warm.scopes);
             }
+            let assemble_s = t_asm.map(|s| s.elapsed().as_secs_f64());
             drop(markets);
+            let t_pub = profile_scopes.then(std::time::Instant::now);
             if state.warm.all_ok {
                 super::joint::tranche::offer_slots(
                     &mut menus,
@@ -2017,6 +2018,22 @@ impl Scoped {
             }
             if any_domain_changed || shape_changed {
                 state.worlds.retain_live()?;
+            }
+            if let (Some(build_s), Some(assemble_s), Some(t_pub)) = (build_s, assemble_s, t_pub) {
+                eprintln!(
+                    "menu_scopes_stage {}",
+                    serde_json::json!({
+                        "cut": cut,
+                        "can_warm": true,
+                        "reused": total_jobs - dirty_vec.len(),
+                        "rebuilt": dirty_vec.len(),
+                        "rebuilt_multi": rebuilt_multi,
+                        "build_s": build_s,
+                        "max_worker_s": max_worker_dur.as_secs_f64(),
+                        "assemble_s": assemble_s,
+                        "publish_s": t_pub.elapsed().as_secs_f64(),
+                    })
+                );
             }
             menus
         } else {
@@ -2149,54 +2166,54 @@ impl Scoped {
             } else {
                 to_build.extend(0..layout.jobs.len());
             }
-            let build_indices = |indices: &[usize]| -> Vec<(usize, books::CachedEntry)> {
-                let mut out = Vec::with_capacity(indices.len());
-                for &j in indices {
-                    let job = &layout.jobs[j];
-                    let orders = job.working.iter().map(|&i| working[i].clone()).collect();
-                    let mut local_refused = BTreeMap::new();
-                    let entry = match Self::scope_menu_with_factors(
-                        snapshot, bankroll, &layout::Projection { job, lowered, by_claim: &layout.factors },
-                        &markets,
-                        job.holdings.clone(), orders, &now, cut, &at, chain, &inventory,
-                        &reserved, &mut local_refused, reward_anchors, &state.worlds, &state.funding,
-                    ) {
-                        Ok((mut menu, factors)) => {
-                            cover::offer(&mut menu, &markets, &job.books, &mut local_refused);
-                            let has_baskets = !menu.alternatives.baskets().is_empty();
-                            books::CachedEntry::Menu(Arc::new(books::CachedScope {
-                                domain: menu.domain,
-                                alternatives: menu.alternatives,
-                                holdings: menu.holdings,
-                                working: menu.working,
-                                refusals: local_refused,
-                                factors,
-                                has_baskets,
-                            }))
-                        }
-                        Err(reason) => books::CachedEntry::Refused(Arc::from(format!("scope: {reason}"))),
-                    };
-                    out.push((j, entry));
-                }
-                out
-            };
-            if threads > 1 && to_build.len() >= parallel_threshold {
-                let chunk_size = to_build.len().div_ceil(threads);
-                std::thread::scope(|scope| {
-                    let workers: Vec<_> = to_build
-                        .chunks(chunk_size)
-                        .map(|chunk| scope.spawn(|| build_indices(chunk)))
-                        .collect();
-                    for worker in workers {
-                        for (j, entry) in worker.join().expect("scope worker") {
-                            resolved[j] = Some(entry);
-                        }
+            let profile_scopes = std::env::var_os("SEMARB_DESK_PROFILE").is_some();
+            // Schedule largest multi-claim scopes first under lock-free dynamic work-stealing so
+            // heavy S1 WorldMdd / interval_cover scopes never serialize on one static chunk.
+            to_build.sort_unstable_by_key(|&j| (std::cmp::Reverse(layout.jobs[j].books.len()), j));
+            let rebuilt_count = to_build.len();
+            let rebuilt_multi = to_build
+                .iter()
+                .filter(|&&j| layout.jobs[j].books.len() > 1)
+                .count();
+            let build_one = |&j: &usize| -> (usize, books::CachedEntry) {
+                let job = &layout.jobs[j];
+                let orders = job.working.iter().map(|&i| working[i].clone()).collect();
+                let mut local_refused = BTreeMap::new();
+                let entry = match Self::scope_menu_with_factors(
+                    snapshot, bankroll, &layout::Projection { job, lowered, by_claim: &layout.factors },
+                    &markets,
+                    job.holdings.clone(), orders, &now, cut, &at, chain, &inventory,
+                    &reserved, &mut local_refused, reward_anchors, &state.worlds, &state.funding,
+                ) {
+                    Ok((mut menu, factors)) => {
+                        cover::offer(&mut menu, &markets, &job.books, &mut local_refused);
+                        let has_baskets = !menu.alternatives.baskets().is_empty();
+                        books::CachedEntry::Menu(Arc::new(books::CachedScope {
+                            domain: menu.domain,
+                            alternatives: menu.alternatives,
+                            holdings: menu.holdings,
+                            working: menu.working,
+                            refusals: local_refused,
+                            factors,
+                            has_baskets,
+                        }))
                     }
-                });
-            } else {
-                for (j, entry) in build_indices(&to_build) {
-                    resolved[j] = Some(entry);
-                }
+                    Err(reason) => books::CachedEntry::Refused(Arc::from(format!("scope: {reason}"))),
+                };
+                (j, entry)
+            };
+            let t_work = profile_scopes.then(std::time::Instant::now);
+            let (built_entries, max_worker_dur): (Vec<(usize, books::CachedEntry)>, std::time::Duration) =
+                if threads > 1 && (to_build.len() >= parallel_threshold || rebuilt_multi > 1) {
+                    crate::parallel::map_steal(&to_build, build_one)
+                } else {
+                    let t0 = std::time::Instant::now();
+                    let out = to_build.iter().map(build_one).collect();
+                    (out, t0.elapsed())
+                };
+            let build_s = t_work.map(|s| s.elapsed().as_secs_f64());
+            for (j, entry) in built_entries {
+                resolved[j] = Some(entry);
             }
             let warm_entries: Vec<books::CachedEntry> = resolved
                 .into_iter()
@@ -2246,21 +2263,18 @@ impl Scoped {
                 }
                 out
             };
+            let total_jobs = layout.jobs.len();
+            let t_asm = profile_scopes.then(std::time::Instant::now);
             let mut menus = Vec::with_capacity(warm_entries.len());
             if threads > 1 && warm_entries.len() >= parallel_threshold {
                 let chunk_size = warm_entries.len().div_ceil(threads);
-                std::thread::scope(|scope| {
-                    let workers: Vec<_> = warm_entries
-                        .chunks(chunk_size)
-                        .map(|chunk| scope.spawn(|| assemble(chunk)))
-                        .collect();
-                    for worker in workers {
-                        menus.extend(worker.join().expect("rebuilt scope assembly worker"));
-                    }
-                });
+                for batch in crate::parallel::map_chunks(&warm_entries, chunk_size, assemble) {
+                    menus.extend(batch);
+                }
             } else {
                 menus = assemble(&warm_entries);
             }
+            let assemble_s = t_asm.map(|s| s.elapsed().as_secs_f64());
             let generation = markets.generation.clone();
             let exposed_jobs: BTreeSet<usize> = layout.exposed_jobs.iter().copied().collect();
             let mut acct_buckets: Vec<((String, String), Vec<usize>)> = Vec::new();
@@ -2342,6 +2356,7 @@ impl Scoped {
                 basket_scopes,
                 all_ok,
             };
+            let t_pub = profile_scopes.then(std::time::Instant::now);
             // Structural scope reuse cannot retain a prior cut's buying power
             // or outstanding reservations. Price any smaller tranche as its own act.
             if state.warm.all_ok {
@@ -2359,6 +2374,22 @@ impl Scoped {
             }
             state.publish(&menus, at)?;
             state.worlds.retain_live()?;
+            if let (Some(build_s), Some(assemble_s), Some(t_pub)) = (build_s, assemble_s, t_pub) {
+                eprintln!(
+                    "menu_scopes_stage {}",
+                    serde_json::json!({
+                        "cut": cut,
+                        "can_warm": false,
+                        "reused": total_jobs - rebuilt_count,
+                        "rebuilt": rebuilt_count,
+                        "rebuilt_multi": rebuilt_multi,
+                        "build_s": build_s,
+                        "max_worker_s": max_worker_dur.as_secs_f64(),
+                        "assemble_s": assemble_s,
+                        "publish_s": t_pub.elapsed().as_secs_f64(),
+                    })
+                );
+            }
             menus
         };
         lap("scopes", &mut timing);

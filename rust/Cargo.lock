@@ -2534,6 +2534,7 @@ dependencies = [
  "libm",
  "mimalloc",
  "proposer",
+ "rayon",
  "reading",
  "rustix 1.1.6",
  "serde",

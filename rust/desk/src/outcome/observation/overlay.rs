@@ -127,52 +127,93 @@ impl Head {
         // that publishes it is visible. Only a snapshot with a prior
         // prefix needs to initialize its observation basis from cells.
         let start = source.position();
-        // Keep small drains inline. On a burst, one worker owns the
-        // same fold and receives the same order while intake verifies
-        // immutable depth and the other consumers observe prints. At
-        // most QUEUED full chunks wait. The read never outlives this
-        // scope, including on a failed intake or publication.
+        // Keep small drains inline. On a burst, hand the owned fold to a single persistent
+        // `"desk-overlay"` worker thread (avoiding ephemeral OS thread spawns & mimalloc arena
+        // abandonment on every 10 ms empirical slice) while intake verifies immutable depth and
+        // the other consumers observe prints on this thread. At most QUEUED full chunks wait.
         // classified(measured_machine): amortize the worker handoff over a compact batch.
         const CHUNK: usize = 256;
         // On the 083936 burst this kept both siblings busy.
         // classified(measured_machine): at most 8,192 queued observations, 32 chunks of 256.
         const QUEUED: usize = 32;
-        let (overlaid, batch) = std::thread::scope(|scope| {
-            let mut inline = Some(&mut *self);
-            let mut worker = None;
-            let mut pending = Vec::new();
-            let overlaid = source.overlay_bounded_with_yield(
-                market,
-                max_entries,
-                max_duration,
-                yield_flag,
-                |change| {
-                    if let Some(input) = ForecastChange::project(&change) {
-                        pending.push(input);
-                        if pending.len() == CHUNK {
-                            let (tx, _) = worker.get_or_insert_with(|| {
-                                let head = inline.take().expect("single forecast owner");
-                                let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<ForecastChange>>(QUEUED);
-                                (tx, scope.spawn(move || head.forecasts(rx.into_iter().flatten())))
-                            });
-                            let full = std::mem::replace(&mut pending, Vec::with_capacity(CHUNK));
-                            tx.send(full).expect("forecast reader alive until sender closes");
+        type OverlayReply = (Head, Vec<Publication>);
+        type OverlayWorkerHandle = (
+            std::sync::mpsc::SyncSender<Vec<ForecastChange>>,
+            std::sync::mpsc::Receiver<OverlayReply>,
+        );
+        type OverlayJob = (
+            Head,
+            std::sync::mpsc::Receiver<Vec<ForecastChange>>,
+            std::sync::mpsc::SyncSender<OverlayReply>,
+        );
+        fn overlay_worker() -> &'static std::sync::Mutex<std::sync::mpsc::Sender<OverlayJob>> {
+            static WORKER: std::sync::OnceLock<
+                std::sync::Mutex<std::sync::mpsc::Sender<OverlayJob>>,
+            > = std::sync::OnceLock::new();
+            WORKER.get_or_init(|| {
+                let (job_tx, job_rx) = std::sync::mpsc::channel::<OverlayJob>();
+                std::thread::Builder::new()
+                    .name("desk-overlay".into())
+                    .spawn(move || {
+                        while let Ok((mut head, rx, reply_tx)) = job_rx.recv() {
+                            let batch = head.forecasts(rx.into_iter().flatten());
+                            let _ = reply_tx.send((head, batch));
                         }
+                    })
+                    .expect("desk overlay worker thread");
+                std::sync::Mutex::new(job_tx)
+            })
+        }
+        let mut delegated = false;
+        let mut worker: Option<OverlayWorkerHandle> = None;
+        let mut pending = Vec::new();
+        let overlaid = source.overlay_bounded_with_yield(
+            market,
+            max_entries,
+            max_duration,
+            yield_flag,
+            |change| {
+                if let Some(input) = ForecastChange::project(&change) {
+                    pending.push(input);
+                    if pending.len() == CHUNK {
+                        let (tx, _) = worker.get_or_insert_with(|| {
+                            let head = std::mem::replace(
+                                self,
+                                Head::new(&exact::num::Q::zero()),
+                            );
+                            delegated = true;
+                            let (tx, rx) =
+                                std::sync::mpsc::sync_channel::<Vec<ForecastChange>>(QUEUED);
+                            let (reply_tx, reply_rx) =
+                                std::sync::mpsc::sync_channel::<(Head, Vec<Publication>)>(1);
+                            overlay_worker()
+                                .lock()
+                                .expect("desk overlay worker lock")
+                                .send((head, rx, reply_tx))
+                                .expect("desk overlay worker alive");
+                            (tx, reply_rx)
+                        });
+                        let full = std::mem::replace(&mut pending, Vec::with_capacity(CHUNK));
+                        tx.send(full)
+                            .expect("forecast reader alive until sender closes");
                     }
-                    each(change);
-                },
-            );
-            let batch = if let Some((tx, task)) = worker {
-                if !pending.is_empty() {
-                    tx.send(pending).expect("forecast reader alive until sender closes");
                 }
-                drop(tx);
-                task.join().expect("ordered forecast fold")
-            } else {
-                inline.expect("inline forecast owner").forecasts(pending)
-            };
-            (overlaid, batch)
-        });
+                each(change);
+            },
+        );
+        let batch = if let Some((tx, reply_rx)) = worker {
+            if !pending.is_empty() {
+                tx.send(pending)
+                    .expect("forecast reader alive until sender closes");
+            }
+            drop(tx);
+            let (returned, batch) = reply_rx.recv().expect("ordered forecast fold");
+            *self = returned;
+            batch
+        } else {
+            debug_assert!(!delegated);
+            self.forecasts(pending)
+        };
         let mut overlaid = overlaid.map_err(|e| format!("market overlay: {e}"))?;
         // The producer holds the mutable market until the batch ends. Only
         // materializing the latest tick is deferred, never its basis at issue.

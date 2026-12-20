@@ -7,6 +7,7 @@ pub mod history;
 pub use intake::hot_path;
 pub mod markout;
 pub mod outcome;
+pub mod parallel;
 mod publication;
 
 pub use proposer;

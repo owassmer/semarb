@@ -2396,21 +2396,31 @@ fn build_funding(cut: &PricingCut<'_>, budget: &Budget<'_>) -> Result<Funding, B
     let mut precision: Option<Q> = None;
     let chunks = if threads > 1 && scoped.menus.len() >= parallel_threshold {
         let chunk_size = scoped.menus.len().div_ceil(threads);
-        let results: Vec<ScopeBuiltCols> = std::thread::scope(|sc| {
-            let mut handles = Vec::new();
-            let mut start = 0usize;
-            while start < scoped.menus.len() {
-                let end = (start + chunk_size).min(scoped.menus.len());
+        let mut ranges = Vec::new();
+        let mut start = 0usize;
+        while start < scoped.menus.len() {
+            let end = (start + chunk_size).min(scoped.menus.len());
+            ranges.push(start..end);
+            start = end;
+        }
+        let slots: Vec<std::sync::Mutex<Option<ScopeBuiltCols>>> =
+            (0..ranges.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        crate::parallel::pool().scope(|sc| {
+            for (range, slot) in ranges.into_iter().zip(&slots) {
                 let run = &build_scope_cols;
-                handles.push(sc.spawn(move || run(start..end)));
-                start = end;
+                sc.spawn(move |_| {
+                    *slot.lock().expect("assemble columns slot") = Some(run(range));
+                });
             }
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("assemble columns thread panicked"))
-                .collect()
         });
-        results
+        slots
+            .into_iter()
+            .map(|slot| {
+                slot.into_inner()
+                    .expect("assemble columns slot")
+                    .expect("assemble columns slot filled")
+            })
+            .collect()
     } else {
         vec![build_scope_cols(0..scoped.menus.len())]
     };
@@ -3247,23 +3257,14 @@ fn assemble_until(
     let built_scopes: Vec<LocalScopeBuilt> =
         if threads > 1 && kept.len() >= parallel_threshold {
             let chunk_size = kept.len().div_ceil(threads);
-            let results: Vec<Result<Vec<LocalScopeBuilt>, BuildError>> = std::thread::scope(|sc| {
-                let mut handles = Vec::new();
-                for chunk in kept.chunks(chunk_size) {
-                    let run = &build_one_scope;
-                    handles.push(sc.spawn(move || {
-                        let mut out = Vec::with_capacity(chunk.len());
-                        for &s in chunk {
-                            out.push(run(s)?);
-                        }
-                        Ok(out)
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("assemble scopes thread panicked"))
-                    .collect()
-            });
+            let results: Vec<Result<Vec<LocalScopeBuilt>, BuildError>> =
+                crate::parallel::map_chunks(&kept, chunk_size, |chunk| {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for &s in chunk {
+                        out.push(build_one_scope(s)?);
+                    }
+                    Ok(out)
+                });
             let mut flat = Vec::with_capacity(kept.len());
             for batch in results {
                 flat.extend(batch?);

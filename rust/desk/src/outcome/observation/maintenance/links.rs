@@ -381,28 +381,27 @@ impl Links {
             output.laws = rows;
             Some((output, links))
         };
-        let workers = match std::thread::available_parallelism() {
-            Ok(n) => n.get(),
-            Err(_) => 1,
-        };
+        let workers = crate::parallel::pool().current_num_threads();
         let projected_results: Vec<ProjectedDomain> =
             if workers > 1 && dirty_list.len() >= PARALLEL_PROJECT_DOMAINS {
-                let chunk_size = dirty_list.len().div_ceil(workers);
-                let chunks: Vec<&[Name]> = dirty_list.chunks(chunk_size).collect();
-                let run_chunk = |slice: &[Name]| -> Vec<ProjectedDomain> {
-                    slice.iter().map(project_one).collect()
-                };
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = chunks[1..]
-                        .iter()
-                        .map(|&chunk| scope.spawn(move || run_chunk(chunk)))
-                        .collect();
-                    let mut out = run_chunk(chunks[0]);
-                    for handle in handles {
-                        out.extend(handle.join().expect("links project worker"));
-                    }
-                    out
-                })
+                // Schedule largest coupled domains first under persistent work-stealing so 600+-claim
+                // S1 domains start immediately at t=0 across all cores, then restore exact `dirty_list`
+                // order for deterministic updates.
+                let mut order: Vec<usize> = (0..dirty_list.len()).collect();
+                order.sort_unstable_by_key(|&idx| {
+                    let claims = match self.domains.get(&dirty_list[idx]) {
+                        Some((domain, _)) => domain.claims.len(),
+                        None => 0,
+                    };
+                    (std::cmp::Reverse(claims), idx)
+                });
+                let (steal_out, _) =
+                    crate::parallel::map_steal(&order, |&idx| (idx, project_one(&dirty_list[idx])));
+                let mut ordered: Vec<ProjectedDomain> = (0..dirty_list.len()).map(|_| None).collect();
+                for (idx, res) in steal_out {
+                    ordered[idx] = res;
+                }
+                ordered
             } else {
                 dirty_list.iter().map(project_one).collect()
             };

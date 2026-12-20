@@ -444,27 +444,15 @@ impl State {
             }
             Ok(out)
         };
-        let workers = match std::thread::available_parallelism() {
-            Ok(n) => n.get(),
-            Err(_) => 1,
-        };
+        let workers = crate::parallel::pool().current_num_threads();
         // classified(measured_machine): parallelize dirty forecast evaluations when enough listings
         // changed to amortize scoped worker dispatch.
         let parallel_threshold = 32usize;
         let evaluated_rows: Vec<(Option<Calibrated>, Option<i64>, Block)> =
             if workers > 1 && dirty_names.len() >= parallel_threshold {
                 let chunk_size = dirty_names.len().div_ceil(workers);
-                let chunks: Vec<&[Name]> = dirty_names.chunks(chunk_size).collect();
-                let results: Vec<Result<Vec<_>, String>> = std::thread::scope(|scope| {
-                    let handles: Vec<_> = chunks[1..]
-                        .iter()
-                        .map(|&chunk| scope.spawn(move || eval_slice(chunk)))
-                        .collect();
-                    let first = eval_slice(chunks[0]);
-                    std::iter::once(first)
-                        .chain(handles.into_iter().map(|h| h.join().expect("forecast worker")))
-                        .collect()
-                });
+                let results: Vec<Result<Vec<_>, String>> =
+                    crate::parallel::map_chunks(&dirty_names, chunk_size, eval_slice);
                 let mut flat = Vec::with_capacity(dirty_names.len());
                 for chunk in results {
                     flat.extend(chunk?);

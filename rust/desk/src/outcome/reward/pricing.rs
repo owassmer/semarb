@@ -39,12 +39,20 @@ pub(super) fn ordered<T: Sync, S: Default, U: Send + Sync>(
         }
         (visits, slowest)
     };
-    let work = std::thread::scope(|scope| {
-        let handles: Vec<_> = (1..workers).map(|_| scope.spawn(worker)).collect();
-        std::iter::once(worker())
-            .chain(handles.into_iter().map(|handle| handle.join().expect("reward worker")))
-            .collect::<Vec<_>>()
+    let work_slots: Vec<OnceLock<(usize, std::time::Duration)>> =
+        (0..workers).map(|_| OnceLock::new()).collect();
+    crate::parallel::pool().scope(|scope| {
+        for slot in &work_slots {
+            let worker = &worker;
+            scope.spawn(move |_| {
+                assert!(slot.set(worker()).is_ok());
+            });
+        }
     });
+    let work: Vec<(usize, std::time::Duration)> = work_slots
+        .into_iter()
+        .map(|slot| slot.into_inner().expect("reward worker"))
+        .collect();
     if profile {
         eprintln!("reward_work {}", serde_json::json!({
             "stage": label, "visited": jobs.len(),

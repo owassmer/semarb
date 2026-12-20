@@ -143,18 +143,8 @@ impl Joint {
             };
             if workers > 1 && stream.guards.len() >= parallel_threshold {
                 let chunk_size = stream.guards.len().div_ceil(workers);
-                let chunks: Vec<&[&QuoteGuard]> = stream.guards.chunks(chunk_size).collect();
                 let outputs: Vec<(Vec<Template>, Vec<&'static str>)> =
-                    std::thread::scope(|scope| {
-                        let handles: Vec<_> = chunks[1..]
-                            .iter()
-                            .map(|&chunk| scope.spawn(move || eval_guards(chunk)))
-                            .collect();
-                        let first = eval_guards(chunks[0]);
-                        std::iter::once(first)
-                            .chain(handles.into_iter().map(|h| h.join().expect("conditional guard worker")))
-                            .collect()
-                    });
+                    crate::parallel::map_chunks(&stream.guards, chunk_size, eval_guards);
                 for (templates, refusals) in outputs {
                     for why in refusals {
                         refuse(why);

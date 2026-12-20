@@ -1471,17 +1471,26 @@ fn finish_bundle(
                         .ok_or("selection evidence out of order")?,
                     None => batch.len(),
                 };
-                let options = std::thread::scope(|scope| {
-                    let mut handles = Vec::new();
-                    for (index, rates) in batch.iter().take(remaining) {
-                        let law = &input.contingent[*index];
+                type ResizeItem<'b> = (
+                    usize,
+                    &'b BTreeMap<(String, String, Key), Q>,
+                    &'b BTreeSet<(&'b String, &'b Key)>,
+                );
+                let batch_items: Vec<ResizeItem<'_>> = batch
+                    .iter()
+                    .take(remaining)
+                    .map(|(index, rates)| {
                         let slot = work
                             .binary_search_by_key(index, |(i, _)| *i)
-                            .map_err(|_| "resize without a priced branch")?;
-                        let affected = &work[slot].1;
-                        let input = &input;
-                        let reserved = &armed;
-                        handles.push(scope.spawn(move || {
+                            .map_err(|_| "resize without a priced branch".to_owned())?;
+                        Ok((*index, rates, &work[slot].1))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                let options: Vec<Proposal> = {
+                    let (raw, _) = desk::parallel::map_steal(
+                        &batch_items,
+                        |&(index, rates, affected)| -> Result<Proposal, String> {
+                            let law = &input.contingent[index];
                             let credal = input.credal.replace(law)?;
                             let Some(mut residual) =
                                 auction.cut.assemble_bounded(&credal, rates, resize_deadline)?
@@ -1491,7 +1500,7 @@ fn finish_bundle(
                             coordinates(joint, &residual)?;
                             let decision = input.search_remaining(
                                 &mut residual,
-                                reserved,
+                                &armed,
                                 Some(law),
                                 resize_deadline,
                             )?;
@@ -1502,14 +1511,11 @@ fn finish_bundle(
                                 rates: rates.clone(),
                                 searches: 1,
                             };
-                            input.classify(&priced, *index, affected)
-                        }));
-                    }
-                    handles
-                        .into_iter()
-                        .map(|handle| handle.join().map_err(|_| "resize worker panicked")?)
-                        .collect::<Result<Vec<_>, String>>()
-                })?;
+                            input.classify(&priced, index, affected)
+                        },
+                    );
+                    raw.into_iter().collect::<Result<Vec<_>, String>>()?
+                };
                 for option in options {
                     match option {
                         Proposal::Interrupted => {

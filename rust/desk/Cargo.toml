@@ -23,6 +23,7 @@ exact = { path = "../exact" }
 intake = { path = "../intake" }
 latent = { path = "../latent" }
 proposer = { path = "../proposer" }
+rayon = "1.12"
 reading = { path = "../reading", default-features = false }
 rustix = { version = "1", features = ["event"] }
 serde = "1"

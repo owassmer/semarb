@@ -797,28 +797,15 @@ impl Market<'_> {
             }
             (local_bounds, local_refusals)
         };
-        let workers = match std::thread::available_parallelism() {
-            Ok(n) => n.get(),
-            Err(_) => 1,
-        };
+        let workers = crate::parallel::pool().current_num_threads();
         let factor_outputs: Vec<FactorOut> =
             if workers > 1 && unique_factors.len() >= PARALLEL_TRANSPORT_FACTORS {
-                let chunk_size = unique_factors.len().div_ceil(workers);
-                let chunks: Vec<&[&JointFactor]> = unique_factors.chunks(chunk_size).collect();
-                let run_chunk = |slice: &[&JointFactor]| -> Vec<FactorOut> {
-                    slice.iter().map(|f| eval_factor(f)).collect()
-                };
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = chunks[1..]
-                        .iter()
-                        .map(|&chunk| scope.spawn(move || run_chunk(chunk)))
-                        .collect();
-                    let mut out = run_chunk(chunks[0]);
-                    for handle in handles {
-                        out.extend(handle.join().expect("transport worker"));
-                    }
-                    out
-                })
+                // Schedule largest factors first under persistent work-stealing so 600+-claim
+                // factors never serialize on one static chunk.
+                let mut ordered: Vec<&JointFactor> = unique_factors;
+                ordered.sort_unstable_by_key(|f| std::cmp::Reverse(f.claims.len()));
+                let (out, _) = crate::parallel::map_steal(&ordered, |f| eval_factor(f));
+                out
             } else {
                 unique_factors.iter().map(|f| eval_factor(f)).collect()
             };

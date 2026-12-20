@@ -776,12 +776,8 @@ impl Projector {
                 }
                 out
             };
-            let (left_out, right_out) = std::thread::scope(|scope| {
-                let handle = scope.spawn(|| run_chunk(right));
-                let left_out = run_chunk(left);
-                let right_out = handle.join().expect("projector resolve worker");
-                (left_out, right_out)
-            });
+            let (left_out, right_out) =
+                crate::parallel::join(|| run_chunk(left), || run_chunk(right));
             for (name, res) in left_out.into_iter().chain(right_out) {
                 pre_resolved.insert(name, res);
             }
@@ -1274,27 +1270,20 @@ impl Projector {
                 };
                 let chunk = names.len().div_ceil(threads).max(PARALLEL_REACH_MIN);
                 let books_ref = &self.books;
-                std::thread::scope(|scope| {
-                    let mut handles = Vec::new();
-                    for slice in names.chunks(chunk) {
-                        handles.push(scope.spawn(move || {
-                            slice
-                                .iter()
-                                .map(|name| match books_ref.get(name) {
-                                    Some(p) => {
-                                        Self::reaches(p, bankroll, exposed.contains(name), utc)
-                                    }
-                                    None => Vec::new(),
-                                })
-                                .collect::<Vec<_>>()
-                        }));
-                    }
-                    let mut out = Vec::with_capacity(names.len());
-                    for handle in handles {
-                        out.extend(handle.join().expect("projector reaches worker"));
-                    }
-                    out
-                })
+                let batches = crate::parallel::map_chunks(&names, chunk, |slice| {
+                    slice
+                        .iter()
+                        .map(|name| match books_ref.get(name) {
+                            Some(p) => Self::reaches(p, bankroll, exposed.contains(name), utc),
+                            None => Vec::new(),
+                        })
+                        .collect::<Vec<_>>()
+                });
+                let mut out = Vec::with_capacity(names.len());
+                for batch in batches {
+                    out.extend(batch);
+                }
+                out
             } else {
                 names
                     .iter()
