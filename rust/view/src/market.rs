@@ -20,7 +20,7 @@ pub(crate) mod pages;
 pub use clocks::{MarketClockIndex, MarketClocks};
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock};
 
 use exact::name::Agreement;
@@ -869,9 +869,10 @@ pub struct Market {
     /// Which cells each socket carries the top of book of.
     top_sockets: BTreeSet<(String, u64, usize)>,
     ticks: BTreeMap<StreamTickKey, StreamTickState>,
-    /// Live listing codes observed in `cells`, used to index listing-scoped ticks for O(1)
-    /// eviction on `retire_listing` without duplicating unrelated telemetry keys.
-    live_listing_codes: BTreeSet<Vec<u8>>,
+    /// Live cell count per listing code (O(1) inc on open, O(1) dec on retire), rebuilt on decode.
+    live_code_counts: HashMap<Vec<u8>, usize>,
+    /// Listing codes that have at least one retired listing (O(1) lookup in `tick`), rebuilt on decode.
+    retired_codes: HashSet<Vec<u8>>,
     /// Reverse index from live listing code to its non-publisher stream ticks, rebuilt on decode.
     ticks_by_listing: HashMap<Vec<u8>, Vec<StreamTickKey>>,
     trade_prints: u64,
@@ -1046,8 +1047,8 @@ impl Market {
                 break;
             }
             self.ending.ended.remove(&(at, key.clone()));
-            self.retire_listing(&key);
-            self.ending.retired.insert(key);
+            let first_retire = self.ending.retired.insert(key.clone());
+            self.retire_listing(&key, first_retire);
         }
     }
 
@@ -1056,8 +1057,8 @@ impl Market {
     /// under every origin, and its later book frames change nothing.
     pub fn retire_ended_listing(&mut self, listing: &Agreement) {
         let key = scoped_key(listing.id());
-        self.retire_listing(&key);
-        self.ending.retired.insert(key);
+        let first_retire = self.ending.retired.insert(key.clone());
+        self.retire_listing(&key, first_retire);
     }
 
     /// Whether `listing`'s cell retired: its book frames change nothing.
@@ -1074,12 +1075,13 @@ impl Market {
 
     /// The ended listing `key`'s cell, under every origin: it holds no book, alternate or top of
     /// book, and no socket carries it. The slot stays, as across runs.
-    fn retire_listing(&mut self, key: &crate::state::Key) {
+    fn retire_listing(&mut self, key: &crate::state::Key, first_retire: bool) {
         let slots: Vec<(String, usize)> = self
             .slots
             .iter()
             .filter_map(|(origin, registries)| registries.get(&key.0)?.get(&key.1).map(|slot| (origin.clone(), *slot)))
             .collect();
+        let retired_slots = slots.len();
         for (origin, slot) in slots {
             self.changed.insert(slot);
             let cell = &mut self.cells[slot];
@@ -1095,15 +1097,22 @@ impl Market {
                 self.top_sockets.remove(&(origin, top.stream_id, slot));
             }
         }
+        if !first_retire {
+            return;
+        }
+        self.retired_codes.insert(key.1.clone());
         // Only drop listing-scoped ticks once no non-retired listing across any origin shares
-        // this code; authoritative publisher fixings are never indexed here.
-        let still_live = self.cells.iter().any(|cell| {
-            cell.listing.id().code() == key.1.as_slice()
-                && !self.ending.retired.contains(&scoped_key(cell.listing.id()))
-                && scoped_key(cell.listing.id()) != *key
-        });
+        // this code; authoritative publisher fixings are never indexed here (O(1) count check).
+        let mut still_live = false;
+        if let Some(count) = self.live_code_counts.get_mut(&key.1) {
+            if *count > retired_slots {
+                *count -= retired_slots;
+                still_live = true;
+            } else {
+                self.live_code_counts.remove(&key.1);
+            }
+        }
         if !still_live {
-            self.live_listing_codes.remove(&key.1);
             if let Some(tick_keys) = self.ticks_by_listing.remove(&key.1) {
                 for tk in tick_keys {
                     if self.ticks.remove(&tk).is_some() {
@@ -1217,18 +1226,7 @@ impl Market {
             .entry(id.registry().to_vec())
             .or_default()
             .insert(id.code().to_vec(), slot);
-        if self.live_listing_codes.insert(id.code().to_vec()) {
-            let code = id.code();
-            let matching: Vec<StreamTickKey> = self
-                .ticks
-                .keys()
-                .filter(|tk| Self::tick_subject_code(tk) == Some(code))
-                .cloned()
-                .collect();
-            if !matching.is_empty() {
-                self.ticks_by_listing.insert(code.to_vec(), matching);
-            }
-        }
+        *self.live_code_counts.entry(id.code().to_vec()).or_default() += 1;
         self.by_origin.entry(origin.to_owned()).or_default().push(slot);
         slot
     }
@@ -1447,9 +1445,7 @@ impl Market {
         self.changed.series.insert((key.0.clone(), key.1.clone()));
         let subject = Self::tick_subject_code(&key).map(<[u8]>::to_vec);
         if let Some(code) = &subject {
-            let retired_listing = self.ending.retired.iter().any(|k| k.1 == *code)
-                && !self.live_listing_codes.contains(code);
-            if retired_listing {
+            if self.retired_codes.contains(code) && !self.live_code_counts.contains_key(code) {
                 return;
             }
         }
@@ -1469,7 +1465,7 @@ impl Market {
             }
             None => {
                 if let Some(code) = subject {
-                    if self.live_listing_codes.contains(&code) {
+                    if self.live_code_counts.contains_key(&code) {
                         self.ticks_by_listing.entry(code).or_default().push(key.clone());
                     }
                 }
@@ -2415,7 +2411,7 @@ crate::encoding::record!(Folded { view, market });
 /// appended (a cell's slot is its place), so they are rebuilt and never written.
 impl crate::encoding::Encoded for Market {
     fn encode(&self, out: &mut Vec<u8>) {
-        let Market { changed: _, slots: _, by_origin: _, cells, sockets, top_sockets, ticks, live_listing_codes: _, ticks_by_listing: _, trade_prints, ending, apart: _ } = self;
+        let Market { changed: _, slots: _, by_origin: _, cells, sockets, top_sockets, ticks, live_code_counts: _, retired_codes: _, ticks_by_listing: _, trade_prints, ending, apart: _ } = self;
         cells.encode(out);
         sockets.encode(out);
         top_sockets.encode(out);
@@ -2440,16 +2436,17 @@ impl crate::encoding::Encoded for Market {
         let ticks: BTreeMap<StreamTickKey, StreamTickState> = crate::encoding::Encoded::decode(input)?;
         let trade_prints: u64 = crate::encoding::Encoded::decode(input)?;
         let ending: Ending = crate::encoding::Encoded::decode(input)?;
-        let mut live_listing_codes = BTreeSet::new();
+        let mut live_code_counts: HashMap<Vec<u8>, usize> = HashMap::new();
         for cell in &cells {
             if !ending.retired.contains(&scoped_key(cell.listing.id())) {
-                live_listing_codes.insert(cell.listing.id().code().to_vec());
+                *live_code_counts.entry(cell.listing.id().code().to_vec()).or_default() += 1;
             }
         }
+        let retired_codes: HashSet<Vec<u8>> = ending.retired.iter().map(|k| k.1.clone()).collect();
         let mut ticks_by_listing: HashMap<Vec<u8>, Vec<StreamTickKey>> = HashMap::new();
         for key in ticks.keys() {
             if let Some(code) = Self::tick_subject_code(key) {
-                if live_listing_codes.contains(code) {
+                if live_code_counts.contains_key(code) {
                     ticks_by_listing.entry(code.to_vec()).or_default().push(key.clone());
                 }
             }
@@ -2466,7 +2463,8 @@ impl crate::encoding::Encoded for Market {
             sockets,
             top_sockets,
             ticks,
-            live_listing_codes,
+            live_code_counts,
+            retired_codes,
             ticks_by_listing,
             trade_prints,
             ending,
@@ -2477,7 +2475,7 @@ impl crate::encoding::Encoded for Market {
         use crate::encoding::field;
         // Every field is written or rebuilt: one added stops the build here.
         let _ = |market: Market| {
-            let Market { changed: _, slots: _, by_origin: _, cells: _, sockets: _, top_sockets: _, ticks: _, live_listing_codes: _, ticks_by_listing: _, trade_prints: _, ending: _, apart: _ } = market;
+            let Market { changed: _, slots: _, by_origin: _, cells: _, sockets: _, top_sockets: _, ticks: _, live_code_counts: _, retired_codes: _, ticks_by_listing: _, trade_prints: _, ending: _, apart: _ } = market;
         };
         form.record(
             std::any::type_name::<Self>(),
