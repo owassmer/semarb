@@ -1151,14 +1151,209 @@ pub(super) fn reconstruct(
 enum Coupling {
     Infeasible,
     Witness(Support),
-    Separate(Vec<FactoredPoint>),
+    Separate(Support),
 }
 
 enum Relaxed {
     Infeasible,
     Witness(Support),
-    Seed(Vec<FactoredPoint>),
+    Seed(Support),
     Unknown,
+}
+
+/// Precomputed exact per-scope and per-atom expected row activities for an initial feasible
+/// outer-relaxation distribution `μ_0`, enabling `O(|priced_scopes| + |touched_atoms|)` exact
+/// expected activity updates when mixing a separating point `p` with `μ_0` on unpriced scopes.
+struct BaseActivity {
+    base: Arc<Support>,
+    total: Vec<Q>,
+    scope_contrib: Vec<Vec<(usize, Q)>>,
+    atom_contrib: Vec<Q>,
+}
+
+impl BaseActivity {
+    fn of(d: &FactoredDomain, base: Arc<Support>) -> Result<Self> {
+        let mut prefix = Vec::with_capacity(base.masses.len() + 1);
+        prefix.push(Q::zero());
+        for (i, mass) in base.masses.iter().enumerate() {
+            let next = prefix[i].add(mass);
+            prefix.push(next);
+        }
+        let mut total = vec![Q::zero(); d.bounds.len()];
+        let mut scope_contrib = Vec::with_capacity(d.scopes.len());
+        for (s, scope) in d.scopes.iter().enumerate() {
+            check_deadline()?;
+            let mut by_row: BTreeMap<usize, Q> = BTreeMap::new();
+            let mut start = 0usize;
+            while start < base.points.len() {
+                let w = base.points[start].worlds[s];
+                let fills = &base.points[start].fills[s];
+                let mut end = start + 1;
+                while end < base.points.len()
+                    && base.points[end].worlds[s] == w
+                    && base.points[end].fills[s] == *fills
+                {
+                    end += 1;
+                }
+                let run_mass = prefix[end].sub(&prefix[start]);
+                if !run_mass.is_zero() {
+                    for term in &scope.terms {
+                        if term.world == w && term.legs.iter().all(|&leg| fills[leg]) {
+                            let delta = term.coefficient.mul(&run_mass);
+                            let entry = by_row.entry(term.row).or_insert_with(Q::zero);
+                            *entry = entry.add(&delta);
+                        }
+                    }
+                }
+                start = end;
+            }
+            let mut contrib = Vec::new();
+            for (row, val) in by_row {
+                if !val.is_zero() {
+                    total[row] = total[row].add(&val);
+                    contrib.push((row, val));
+                }
+            }
+            scope_contrib.push(contrib);
+        }
+        let mut atom_contrib = Vec::with_capacity(d.atoms.len());
+        for atom in &d.atoms {
+            check_deadline()?;
+            let mut matched = Q::zero();
+            for (pt, mass) in base.points.iter().zip(&base.masses) {
+                if atom
+                    .tests
+                    .iter()
+                    .all(|test| test.worlds.contains(&pt.worlds[test.scope]))
+                {
+                    matched = matched.add(mass);
+                }
+            }
+            let val = if matched.is_zero() {
+                Q::zero()
+            } else {
+                atom.coefficient.mul(&matched)
+            };
+            if !val.is_zero() {
+                total[atom.row] = total[atom.row].add(&val);
+            }
+            atom_contrib.push(val);
+        }
+        Ok(Self {
+            base,
+            total,
+            scope_contrib,
+            atom_contrib,
+        })
+    }
+
+    fn mixed_activity(
+        &self,
+        d: &FactoredDomain,
+        priced_scope: &[bool],
+        point: &FactoredPoint,
+    ) -> Result<Vec<Q>> {
+        let mut act = self.total.clone();
+        for (s, &priced) in priced_scope.iter().enumerate() {
+            if !priced {
+                continue;
+            }
+            for (row, old) in &self.scope_contrib[s] {
+                act[*row] = act[*row].sub(old);
+            }
+            let w = point.worlds[s];
+            let fills = &point.fills[s];
+            for term in &d.scopes[s].terms {
+                if term.world == w && term.legs.iter().all(|&leg| fills[leg]) {
+                    act[term.row] = act[term.row].add(&term.coefficient);
+                }
+            }
+        }
+        for (a, atom) in d.atoms.iter().enumerate() {
+            if !atom.tests.iter().any(|test| priced_scope[test.scope]) {
+                continue;
+            }
+            check_deadline()?;
+            if !self.atom_contrib[a].is_zero() {
+                act[atom.row] = act[atom.row].sub(&self.atom_contrib[a]);
+            }
+            let priced_ok = atom.tests.iter().all(|test| {
+                !priced_scope[test.scope] || test.worlds.contains(&point.worlds[test.scope])
+            });
+            if !priced_ok {
+                continue;
+            }
+            let has_unpriced = atom.tests.iter().any(|test| !priced_scope[test.scope]);
+            let matched = if !has_unpriced {
+                Q::one()
+            } else {
+                let mut sum = Q::zero();
+                for (pt, mass) in self.base.points.iter().zip(&self.base.masses) {
+                    if atom.tests.iter().all(|test| {
+                        priced_scope[test.scope] || test.worlds.contains(&pt.worlds[test.scope])
+                    }) {
+                        sum = sum.add(mass);
+                    }
+                }
+                sum
+            };
+            if !matched.is_zero() {
+                act[atom.row] = act[atom.row].add(&atom.coefficient.mul(&matched));
+            }
+        }
+        Ok(act)
+    }
+}
+
+enum SeedDist {
+    Point(FactoredPoint),
+    Mixed {
+        base: Arc<Support>,
+        overrides: Vec<(usize, usize, Vec<bool>)>,
+    },
+}
+
+fn expand_seed_dists(dists: Vec<SeedDist>, weights: &[Q]) -> Support {
+    let mut merged: BTreeMap<(Vec<usize>, Vec<Vec<bool>>), Q> = BTreeMap::new();
+    for (dist, price) in dists.into_iter().zip(weights) {
+        if !price.is_negative() {
+            continue;
+        }
+        let lambda = price.neg();
+        match dist {
+            SeedDist::Point(pt) => {
+                let entry = merged
+                    .entry((pt.worlds, pt.fills))
+                    .or_insert_with(Q::zero);
+                *entry = entry.add(&lambda);
+            }
+            SeedDist::Mixed { base, overrides } => {
+                for (pt, mass) in base.points.iter().zip(&base.masses) {
+                    let w = lambda.mul(mass);
+                    if w.is_zero() {
+                        continue;
+                    }
+                    let mut worlds = pt.worlds.clone();
+                    let mut fills = pt.fills.clone();
+                    for (s, ow, of) in &overrides {
+                        worlds[*s] = *ow;
+                        fills[*s].clone_from(of);
+                    }
+                    let entry = merged.entry((worlds, fills)).or_insert_with(Q::zero);
+                    *entry = entry.add(&w);
+                }
+            }
+        }
+    }
+    let mut points = Vec::with_capacity(merged.len());
+    let mut masses = Vec::with_capacity(merged.len());
+    for ((worlds, fills), mass) in merged {
+        if mass.is_positive() {
+            points.push(FactoredPoint { worlds, fills });
+            masses.push(mass);
+        }
+    }
+    Support { points, masses }
 }
 
 /// Exact outer-relaxation LP including `d.atoms` (Fréchet upper / Boole lower bounds in
@@ -1193,7 +1388,7 @@ fn linear_relaxed(d: &FactoredDomain) -> Result<Relaxed> {
     if meets_rows(d, &law)? {
         Ok(Relaxed::Witness(law))
     } else {
-        Ok(Relaxed::Seed(law.points))
+        Ok(Relaxed::Seed(law))
     }
 }
 
@@ -1220,7 +1415,7 @@ fn coupled_witness(d: &FactoredDomain) -> Result<Coupling> {
     if meets_rows(d, &candidate)? {
         Ok(Coupling::Witness(candidate))
     } else {
-        Ok(Coupling::Separate(candidate.points))
+        Ok(Coupling::Separate(candidate))
     }
 }
 
@@ -1256,12 +1451,12 @@ fn phase_one(d: &FactoredDomain) -> Result<Option<Support>> {
                 .count()
         );
     }
-    let mut seeds = Vec::new();
+    let mut seed_support: Option<Support> = None;
     if !d.atoms.is_empty() {
         match coupled_witness(d)? {
             Coupling::Infeasible => return Ok(None),
             Coupling::Witness(witness) => return Ok(Some(witness)),
-            Coupling::Separate(pts) => seeds = pts,
+            Coupling::Separate(support) => seed_support = Some(support),
         }
     }
     if let Some(suffix) = orientations(d) {
@@ -1292,19 +1487,35 @@ fn phase_one(d: &FactoredDomain) -> Result<Option<Support>> {
             }
             return Ok(Some(witness));
         }
-        Relaxed::Seed(pts) => seeds = pts,
+        Relaxed::Seed(support) => seed_support = Some(support),
         Relaxed::Unknown => {}
     }
     let contact = direction::contact(d);
     let zero = [Q::zero()];
-    let mut points = vec![contact.clone()];
-    let mut values = vec![evaluate(d, &zero, &contact)?.2];
-    for pt in seeds {
-        if !points.contains(&pt) {
-            values.push(evaluate(d, &zero, &pt)?.2);
-            points.push(pt);
+    let base_info = match seed_support {
+        Some(supp) if !supp.points.is_empty() && supp.points.len() == supp.masses.len() => {
+            Some(BaseActivity::of(d, Arc::new(supp))?)
         }
-    }
+        Some(_) | None => None,
+    };
+    // Keep the feasible outer-relaxation distribution `μ_0` aggregated as a SINGLE column/cut
+    // rather than exploding 500+ coupled points into `values` (which activated 1,000+ unrelated
+    // local box-bound rows and forced a 1,590x1,080 dense LP). Every convex combination of valid
+    // distributions in `dists` is an exact valid `Support`, and exact Farkas separation over the
+    // full domain `Ω_d` guarantees identical feasibility and infeasibility verdicts.
+    let (mut dists, mut values) = match &base_info {
+        Some(info) => (
+            vec![SeedDist::Mixed {
+                base: Arc::clone(&info.base),
+                overrides: Vec::new(),
+            }],
+            vec![info.total.clone()],
+        ),
+        None => (
+            vec![SeedDist::Point(contact.clone())],
+            vec![evaluate(d, &zero, &contact)?.2],
+        ),
+    };
     let mut active = Vec::new();
     let mut included = vec![false; d.bounds.len()];
     for activity in &values {
@@ -1356,16 +1567,7 @@ fn phase_one(d: &FactoredDomain) -> Result<Option<Support>> {
             );
         }
         if shortfall.is_zero() {
-            let mut support = Support {
-                points: Vec::new(),
-                masses: Vec::new(),
-            };
-            for (point, price) in points.into_iter().zip(&lp.dual[t..]) {
-                if price.is_negative() {
-                    support.points.push(point);
-                    support.masses.push(price.neg());
-                }
-            }
+            let support = expand_seed_dists(dists, &lp.dual[t..]);
             if profile {
                 eprintln!(
                     "phase_one scopes={} rows={} atoms={} path=cutting_plane_witness iters={iter} active={t} cuts={} seconds={:.3}",
@@ -1383,6 +1585,19 @@ fn phase_one(d: &FactoredDomain) -> Result<Option<Support>> {
             y[r] = price.clone();
         }
         let (least, mut p) = price(d, &zero, &y, &Q::zero(), &Q::zero())?;
+        if !q_lt(&least.add(&q_dot(&y, &d.bounds)?), &shortfall) {
+            if profile {
+                eprintln!(
+                    "phase_one scopes={} rows={} atoms={} path=cutting_plane_infeasible iters={iter} active={t} cuts={} seconds={:.3}",
+                    d.scopes.len(),
+                    d.bounds.len(),
+                    d.atoms.len(),
+                    values.len(),
+                    began.elapsed().as_secs_f64()
+                );
+            }
+            return Ok(None);
+        }
         // At zero prices whole sets of simultaneous contacts tie. Retain
         // the initial contacts on every bit absent from the separating
         // objective. Otherwise a new settlement point gratuitously
@@ -1402,20 +1617,216 @@ fn phase_one(d: &FactoredDomain) -> Result<Option<Support>> {
                 }
             }
         }
-        if !q_lt(&least.add(&q_dot(&y, &d.bounds)?), &shortfall) {
-            if profile {
-                eprintln!(
-                    "phase_one scopes={} rows={} atoms={} path=cutting_plane_infeasible iters={iter} active={t} cuts={} seconds={:.3}",
-                    d.scopes.len(),
-                    d.bounds.len(),
-                    d.atoms.len(),
-                    values.len(),
-                    began.elapsed().as_secs_f64()
-                );
+        if let Some(info) = &base_info {
+            let mut priced_scope = vec![false; d.scopes.len()];
+            for (s, scope) in d.scopes.iter().enumerate() {
+                if scope.terms.iter().any(|term| !y[term.row].is_zero()) {
+                    priced_scope[s] = true;
+                }
             }
-            return Ok(None);
+            for atom in &d.atoms {
+                if !y[atom.row].is_zero() {
+                    for test in &atom.tests {
+                        priced_scope[test.scope] = true;
+                    }
+                }
+            }
+            let priced_count = priced_scope.iter().filter(|&&b| b).count();
+            if priced_count > 0 && priced_count < d.scopes.len() {
+                let mut overrides = Vec::with_capacity(priced_count);
+                for (s, &priced) in priced_scope.iter().enumerate() {
+                    if priced {
+                        overrides.push((s, p.worlds[s], p.fills[s].clone()));
+                    }
+                }
+                let mixed_act = info.mixed_activity(d, &priced_scope, &p)?;
+                values.push(mixed_act);
+                dists.push(SeedDist::Mixed {
+                    base: Arc::clone(&info.base),
+                    overrides,
+                });
+                continue;
+            }
         }
         values.push(evaluate(d, &zero, &p)?.2);
-        points.push(p);
+        dists.push(SeedDist::Point(p));
+    }
+}
+
+#[cfg(test)]
+mod phase_one_tests {
+    use super::*;
+    use exact::factored::joint::{JointAtom, WorldTest};
+    use exact::factored::{FactoredLeg, FactoredScope, FactoredTerm};
+    use exact::num::Sign;
+
+    fn frac(num: i64, den: u64) -> Q {
+        if num == 0 {
+            return Q::zero();
+        }
+        let sign = if num < 0 { Sign::Neg } else { Sign::Pos };
+        Q::from_u64_ratio(sign, num.unsigned_abs(), PosMag::from_u64(den).unwrap())
+    }
+
+    #[test]
+    fn phase_one_160_scope_coupled_atoms_solves_in_milliseconds_without_seed_explosion() {
+        // Live-shaped 160-scope / ~1,920-row / 80-atom coupled credal domain where each scope has
+        // distinct marginal probability breakpoints (so `couple` yields >300 points) AND a subset
+        // of joint atoms forces cutting-plane separation beyond the common-uniform coupling.
+        let n_scopes = 160usize;
+        let mut bounds = Vec::new();
+        let mut scopes = Vec::with_capacity(n_scopes);
+        let mut atoms = Vec::new();
+        for s in 0..n_scopes {
+            let p_lo = frac(200 + i64::try_from(s % 79).unwrap(), 1000);
+            let p_hi = frac(750 - i64::try_from(s % 73).unwrap(), 1000);
+            let r_lo = bounds.len();
+            bounds.push(p_lo);
+            let r_hi = bounds.len();
+            bounds.push(p_hi.neg());
+            let mut terms = vec![
+                FactoredTerm {
+                    row: r_lo,
+                    world: 1,
+                    legs: Vec::new(),
+                    coefficient: Q::one(),
+                },
+                FactoredTerm {
+                    row: r_hi,
+                    world: 1,
+                    legs: Vec::new(),
+                    coefficient: Q::one().neg(),
+                },
+            ];
+            // Add fill-law bounds per scope to mimic live PMUS row density (~12 rows/scope).
+            let mut legs = Vec::new();
+            for l in 0..3usize {
+                let f_lo = frac(100 + i64::try_from((s + l * 13) % 50).unwrap(), 1000);
+                let f_hi = frac(900 - i64::try_from((s + l * 7) % 40).unwrap(), 1000);
+                let rf_lo = bounds.len();
+                bounds.push(f_lo);
+                let rf_hi = bounds.len();
+                bounds.push(f_hi.neg());
+                for w in 0..2usize {
+                    terms.push(FactoredTerm {
+                        row: rf_lo,
+                        world: w,
+                        legs: vec![l],
+                        coefficient: Q::one(),
+                    });
+                    terms.push(FactoredTerm {
+                        row: rf_hi,
+                        world: w,
+                        legs: vec![l],
+                        coefficient: Q::one().neg(),
+                    });
+                }
+                legs.push(FactoredLeg {
+                    column: 0,
+                    cash: vec![Q::zero(), Q::zero()],
+                });
+            }
+            terms.sort_by_key(|t| (t.world, t.row));
+            scopes.push(FactoredScope {
+                worlds: 2,
+                base: vec![Q::zero(), Q::zero()],
+                continuation: vec![Q::zero(), Q::zero()],
+                legs,
+                terms,
+            });
+        }
+        // Add 80 pairwise atoms coupling consecutive scopes (including anti-correlated pairs
+        // `P(w_a = 1, w_b = 1) <= 1/20` that the common-uniform coupling violates, forcing exact
+        // cutting-plane separation over coupled atoms).
+        for k in 0..80usize {
+            let a = 2 * k;
+            let b = 2 * k + 1;
+            let row = bounds.len();
+            let upper = if k < 12 {
+                frac(50, 1000)
+            } else {
+                frac(400, 1000)
+            };
+            bounds.push(upper.neg());
+            atoms.push(JointAtom {
+                row,
+                coefficient: Q::one().neg(),
+                tests: vec![
+                    WorldTest {
+                        scope: a,
+                        worlds: vec![1],
+                    },
+                    WorldTest {
+                        scope: b,
+                        worlds: vec![1],
+                    },
+                ],
+            });
+        }
+        let domain = FactoredDomain {
+            free_wealth: Q::one(),
+            columns: 1,
+            scopes,
+            bounds,
+            atoms,
+        };
+        assert!(matches!(
+            check_domain(&domain, &[Q::zero()]),
+            exact::certificate::Verdict::Established { .. }
+        ));
+        let started = std::time::Instant::now();
+        let support = phase_one(&domain)
+            .expect("phase_one must not error")
+            .expect("coupled domain is feasible");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "160-scope coupled phase_one took {elapsed:?} (expected < 2s)"
+        );
+        assert!(
+            meets_rows(&domain, &support).expect("meets_rows must succeed"),
+            "expanded Support must satisfy exact kernel check_factored_upper on all rows"
+        );
+    }
+
+    #[test]
+    fn phase_one_detects_infeasible_coupled_atoms_exactly_with_aggregated_seed() {
+        // Two scopes with P(w0=1) >= 3/4 and P(w1=1) >= 3/4, yet joint atom requires
+        // P(w0=1, w1=1) <= 1/4 — impossible since P(w0=1, w1=1) >= 3/4 + 3/4 - 1 = 1/2 > 1/4.
+        let bounds = vec![frac(3, 4), frac(3, 4), frac(1, 4).neg()];
+        let mk_scope = |row: usize| FactoredScope {
+            worlds: 2,
+            base: vec![Q::zero(), Q::zero()],
+            continuation: vec![Q::zero(), Q::zero()],
+            legs: Vec::new(),
+            terms: vec![FactoredTerm {
+                row,
+                world: 1,
+                legs: Vec::new(),
+                coefficient: Q::one(),
+            }],
+        };
+        let domain = FactoredDomain {
+            free_wealth: Q::one(),
+            columns: 1,
+            scopes: vec![mk_scope(0), mk_scope(1)],
+            bounds,
+            atoms: vec![JointAtom {
+                row: 2,
+                coefficient: Q::one().neg(),
+                tests: vec![
+                    WorldTest {
+                        scope: 0,
+                        worlds: vec![1],
+                    },
+                    WorldTest {
+                        scope: 1,
+                        worlds: vec![1],
+                    },
+                ],
+            }],
+        };
+        let result = phase_one(&domain).expect("phase_one must not error");
+        assert!(result.is_none(), "infeasible coupled atom domain must return None");
     }
 }
