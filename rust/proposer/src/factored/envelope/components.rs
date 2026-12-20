@@ -1892,7 +1892,7 @@ pub(super) fn solve_partitioned(
     let results: Vec<std::sync::Mutex<Option<PartOutcome>>> =
         (0..parts.len()).map(|_| std::sync::Mutex::new(None)).collect();
 
-    std::thread::scope(|scope| {
+    crate::parallel::pool().scope(|scope| {
         for _ in 0..workers {
             let parts = &parts;
             let order = &order;
@@ -1900,7 +1900,7 @@ pub(super) fn solve_partitioned(
             let results = &results;
             let intr = intr.clone();
             let wave = wave_deadline.clone();
-            scope.spawn(move || {
+            scope.spawn(move |_| {
                 with_deadline(dl, || {
                     with_interrupt(intr, || {
                         crate::factored::with_wave_deadline(wave.clone(), || {

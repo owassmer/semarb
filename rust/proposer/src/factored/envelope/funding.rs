@@ -412,33 +412,45 @@ pub(super) fn solve(
         if threads > 1 && blocks.len() >= parallel_threshold {
             let chunk_size = blocks.len().div_ceil(threads);
             let prices_ref = &prices;
-            let results: Vec<Result<(usize, Vec<Proposal>)>> = std::thread::scope(|s| {
-                let mut handles = Vec::new();
-                for (chunk_idx, chunk) in blocks.chunks_mut(chunk_size).enumerate() {
+            let wave = crate::factored::current_wave_deadline();
+            type FundingChunkResult = Result<(usize, Vec<Proposal>)>;
+            let chunk_count = blocks.len().div_ceil(chunk_size);
+            let slots: Vec<std::sync::Mutex<Option<FundingChunkResult>>> =
+                (0..chunk_count).map(|_| std::sync::Mutex::new(None)).collect();
+            crate::parallel::pool().scope(|s| {
+                for (chunk_idx, (chunk, slot)) in
+                    blocks.chunks_mut(chunk_size).zip(&slots).enumerate()
+                {
                     let base_id = chunk_idx * chunk_size;
                     let run = &price_one;
                     let int_flag = interrupt.clone();
-                    handles.push(s.spawn(move || {
-                        with_deadline(deadline, || {
+                    let wave_flag = wave.clone();
+                    s.spawn(move |_| {
+                        let out = with_deadline(deadline, || {
                             with_interrupt(int_flag, || {
-                                let mut local_pivots = 0usize;
-                                let mut chunk_proposals = Vec::new();
-                                for (offset, block) in chunk.iter_mut().enumerate() {
-                                    if let Some(prop) = run(base_id + offset, block, prices_ref, &mut local_pivots)? {
-                                        chunk_proposals.push(prop);
+                                crate::factored::with_wave_deadline(wave_flag, || {
+                                    let mut local_pivots = 0usize;
+                                    let mut chunk_proposals = Vec::new();
+                                    for (offset, block) in chunk.iter_mut().enumerate() {
+                                        if let Some(prop) =
+                                            run(base_id + offset, block, prices_ref, &mut local_pivots)?
+                                        {
+                                            chunk_proposals.push(prop);
+                                        }
                                     }
-                                }
-                                Ok((local_pivots, chunk_proposals))
+                                    Ok((local_pivots, chunk_proposals))
+                                })
                             })
-                        })
-                    }));
+                        });
+                        *slot.lock().expect("funding chunk slot") = Some(out);
+                    });
                 }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("funding pricing thread panicked"))
-                    .collect()
             });
-            for chunk in results {
+            for slot in slots {
+                let chunk = slot
+                    .into_inner()
+                    .expect("funding chunk slot")
+                    .expect("funding chunk result");
                 let (local_pivots, chunk_proposals) = chunk?;
                 pivots += local_pivots;
                 proposals.extend(chunk_proposals);

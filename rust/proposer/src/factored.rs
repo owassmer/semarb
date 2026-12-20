@@ -142,6 +142,11 @@ pub(crate) fn current_interrupt() -> Option<Arc<AtomicBool>> {
     SEARCH_INTERRUPT.with(|slot| slot.borrow().clone())
 }
 
+/// Read the current thread's fast-wave cutoff so nested worker tasks inherit it cleanly.
+pub(crate) fn current_wave_deadline() -> Option<Arc<std::sync::OnceLock<Instant>>> {
+    SEARCH_WAVE_DEADLINE.with(|slot| slot.borrow().clone())
+}
+
 /// Available worker threads for deterministic parallel component and block solves.
 pub(crate) fn worker_threads() -> usize {
     match std::thread::available_parallelism() {

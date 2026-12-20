@@ -1841,18 +1841,23 @@ impl Columns {
         for (idx, &col) in dirty.iter().enumerate() {
             buckets[idx % workers].push(col);
         }
-        std::thread::scope(|scope| {
+        let all_valid = std::sync::atomic::AtomicBool::new(true);
+        crate::parallel::pool().scope(|scope| {
             let mut iter = buckets.iter();
             let first = iter.next().expect("nonempty worker bucket");
-            let checks: Vec<_> = iter
-                .map(|block| scope.spawn(move || verify_slice(block)))
-                .collect();
-            let mut valid = verify_slice(first);
-            for check in checks {
-                valid &= check.join().expect("dual verification worker");
+            for block in iter {
+                let valid = &all_valid;
+                scope.spawn(move |_| {
+                    if !verify_slice(block) {
+                        valid.store(false, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
             }
-            valid
-        })
+            if !verify_slice(first) {
+                all_valid.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        all_valid.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 

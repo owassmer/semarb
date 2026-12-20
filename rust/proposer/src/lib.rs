@@ -41,6 +41,7 @@ pub mod execution;
 pub mod factored;
 pub mod growth;
 pub mod interval_cover;
+pub(crate) mod parallel;
 pub mod portfolio;
 pub mod qmath;
 pub mod replication;

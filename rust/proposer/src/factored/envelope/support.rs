@@ -801,19 +801,22 @@ pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Red
             };
             type ScreenItem = (Vec<usize>, Option<Support>, bool);
             type IndexedScreen = (usize, ScreenItem);
+            let wave = crate::factored::current_wave_deadline();
             let next_work = std::sync::atomic::AtomicUsize::new(0);
-            let results: Vec<Result<Vec<IndexedScreen>>> =
-                std::thread::scope(|s| {
-                    let mut handles = Vec::with_capacity(threads);
-                    for _ in 0..threads {
-                        let run = &screen_group;
-                        let cache = &previous;
-                        let slots = &work_slots;
-                        let cursor = &next_work;
-                        let int_flag = interrupt.clone();
-                        handles.push(s.spawn(move || {
-                            with_deadline(deadline, || {
-                                with_interrupt(int_flag, || {
+            let result_slots: Vec<Mutex<Option<Result<Vec<IndexedScreen>>>>> =
+                (0..threads).map(|_| Mutex::new(None)).collect();
+            crate::parallel::pool().scope(|s| {
+                for res_slot in &result_slots {
+                    let run = &screen_group;
+                    let cache = &previous;
+                    let slots = &work_slots;
+                    let cursor = &next_work;
+                    let int_flag = interrupt.clone();
+                    let wave_flag = wave.clone();
+                    s.spawn(move |_| {
+                        let out = with_deadline(deadline, || {
+                            with_interrupt(int_flag, || {
+                                crate::factored::with_wave_deadline(wave_flag, || {
                                     let mut batch = cache.batch();
                                     let mut out = Vec::new();
                                     loop {
@@ -832,15 +835,17 @@ pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Red
                                     Ok(out)
                                 })
                             })
-                        }));
-                    }
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().expect("support screen thread panicked"))
-                        .collect()
-                });
+                        });
+                        *res_slot.lock().expect("screen result slot") = Some(out);
+                    });
+                }
+            });
             let mut ordered: Vec<IndexedScreen> = Vec::with_capacity(count);
-            for batch in results {
+            for slot in result_slots {
+                let batch = slot
+                    .into_inner()
+                    .expect("screen result slot")
+                    .expect("screen result populated");
                 match batch {
                     Ok(items) => ordered.extend(items),
                     Err(err) => {
@@ -1052,56 +1057,62 @@ fn solve(d: &FactoredDomain) -> Result<Option<Support>> {
                 .collect()
         };
         type MarginalBatch = Option<Vec<(usize, Marginal)>>;
+        let wave = crate::factored::current_wave_deadline();
         let next_work = std::sync::atomic::AtomicUsize::new(0);
         let infeasible = std::sync::atomic::AtomicBool::new(false);
-        let results: Vec<Result<MarginalBatch>> = std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(threads);
-            for _ in 0..threads {
+        let result_slots: Vec<Mutex<Option<Result<MarginalBatch>>>> =
+            (0..threads).map(|_| Mutex::new(None)).collect();
+        crate::parallel::pool().scope(|s| {
+            for res_slot in &result_slots {
                 let run = &solve_group;
                 let cache = &previous;
                 let slots = &work_slots;
                 let cursor = &next_work;
                 let stop = &infeasible;
                 let int_flag = interrupt.clone();
-                handles.push(s.spawn(move || {
-                    with_deadline(deadline, || {
+                let wave_flag = wave.clone();
+                s.spawn(move |_| {
+                    let out = with_deadline(deadline, || {
                         with_interrupt(int_flag, || {
-                            let mut batch = cache.batch();
-                            let mut out = Vec::new();
-                            loop {
-                                if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                                    return Ok(None);
+                            crate::factored::with_wave_deadline(wave_flag, || {
+                                let mut batch = cache.batch();
+                                let mut out = Vec::new();
+                                loop {
+                                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                                        return Ok(None);
+                                    }
+                                    let slot = cursor
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if slot >= slots.len() {
+                                        break;
+                                    }
+                                    let Some((orig_idx, group)) =
+                                        slots[slot].lock().expect("solve work slot").take()
+                                    else {
+                                        continue;
+                                    };
+                                    let Some(part) = run(group, &mut batch)? else {
+                                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        return Ok(None);
+                                    };
+                                    if let Some(marginal) = part {
+                                        out.push((orig_idx, marginal));
+                                    }
                                 }
-                                let slot = cursor
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                if slot >= slots.len() {
-                                    break;
-                                }
-                                let Some((orig_idx, group)) =
-                                    slots[slot].lock().expect("solve work slot").take()
-                                else {
-                                    continue;
-                                };
-                                let Some(part) = run(group, &mut batch)? else {
-                                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                                    return Ok(None);
-                                };
-                                if let Some(marginal) = part {
-                                    out.push((orig_idx, marginal));
-                                }
-                            }
-                            Ok(Some(out))
+                                Ok(Some(out))
+                            })
                         })
-                    })
-                }));
+                    });
+                    *res_slot.lock().expect("solve result slot") = Some(out);
+                });
             }
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("support solve thread panicked"))
-                .collect()
         });
         let mut ordered_parts: Vec<(usize, Marginal)> = Vec::new();
-        for batch in results {
+        for slot in result_slots {
+            let batch = slot
+                .into_inner()
+                .expect("solve result slot")
+                .expect("solve result populated");
             let Some(chunk_parts) = batch? else {
                 return Ok(None);
             };

@@ -695,12 +695,12 @@ impl TrialProofs {
 // Only pure, non-interruptible exact checks run on helpers. Keep
 // deadline-aware search on its own thread. Callers consume the results
 // in proof order, regardless of which check completed first.
-pub(super) fn independent<A: Send, B: Send, C: Send, D>(
+pub(super) fn independent<A: Send, B: Send, C: Send, D: Send>(
     columns: usize,
     a: impl FnOnce() -> A + Send,
     b: impl FnOnce() -> B + Send,
     c: impl FnOnce() -> C + Send,
-    d: impl FnOnce() -> D,
+    d: impl FnOnce() -> D + Send,
 ) -> (A, B, C, D) {
     // classified(measured_machine): amortize dispatch on large portfolios.
     let large = columns >= 256;
@@ -711,18 +711,54 @@ pub(super) fn independent<A: Send, B: Send, C: Send, D>(
     let Ok(_permit) = crate::sparse_portfolio::numerical::PROOF_DISPATCH.try_lock() else {
         return (a(), b(), c(), d());
     };
-    std::thread::scope(|scope| {
-        let first = scope.spawn(a);
-        let second = scope.spawn(b);
-        let third = scope.spawn(c);
-        let last = d();
-        (
-            first.join().expect("first portfolio check"),
-            second.join().expect("second portfolio check"),
-            third.join().expect("third portfolio check"),
-            last,
-        )
-    })
+    let dl = current_deadline();
+    let intr = current_interrupt();
+    let wave = crate::factored::current_wave_deadline();
+    let mut first = None;
+    let mut second = None;
+    let mut third = None;
+    let mut last = None;
+    crate::parallel::pool().scope(|scope| {
+        let first_slot = &mut first;
+        let second_slot = &mut second;
+        let third_slot = &mut third;
+        let intr_a = intr.clone();
+        let wave_a = wave.clone();
+        scope.spawn(move |_| {
+            *first_slot = Some(with_deadline(dl, || {
+                with_interrupt(intr_a, || {
+                    crate::factored::with_wave_deadline(wave_a, a)
+                })
+            }));
+        });
+        let intr_b = intr.clone();
+        let wave_b = wave.clone();
+        scope.spawn(move |_| {
+            *second_slot = Some(with_deadline(dl, || {
+                with_interrupt(intr_b, || {
+                    crate::factored::with_wave_deadline(wave_b, b)
+                })
+            }));
+        });
+        let intr_c = intr.clone();
+        let wave_c = wave.clone();
+        scope.spawn(move |_| {
+            *third_slot = Some(with_deadline(dl, || {
+                with_interrupt(intr_c, || {
+                    crate::factored::with_wave_deadline(wave_c, c)
+                })
+            }));
+        });
+        last = Some(with_deadline(dl, || {
+            with_interrupt(intr, || crate::factored::with_wave_deadline(wave, d))
+        }));
+    });
+    (
+        first.expect("first portfolio check"),
+        second.expect("second portfolio check"),
+        third.expect("third portfolio check"),
+        last.expect("fourth portfolio check"),
+    )
 }
 
 /// A single world can rule out an entire family of refinements at these
