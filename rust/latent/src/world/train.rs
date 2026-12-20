@@ -1283,8 +1283,10 @@ impl Trainer {
         }
 
         let mut observed = queries.len() + native.len();
-        let mut count = groups.len() + usize::from(!native.is_empty());
-        let weights = native_weights(native.iter().map(|(domain, _)| *domain))?;
+        let query_families: usize = groups.values().map(BTreeMap::len).sum();
+        let (weights, native_families) =
+            native_weights(native.iter().map(|(domain, _)| *domain))?;
+        let mut count = query_families + native_families;
         let mut batched_4cell: Vec<(&Native, &[bool], i64, f32)> = Vec::new();
         let mut general_native: Vec<(&Native, &[bool], Vec<i64>, f32)> = Vec::new();
         for (((domain, mask), indices), weight) in
@@ -1421,8 +1423,9 @@ impl Trainer {
         let decision_count = economic.len();
         for scores in [economic, coarsened] {
             if !scores.is_empty() {
-                terms.push(Tensor::cat(scores, 0).mean());
-                count += 1;
+                let n_scores = scores.len();
+                terms.push(Tensor::cat(scores, 0).sum());
+                count += n_scores;
             }
         }
 
@@ -1445,8 +1448,8 @@ impl Trainer {
                 if task.observed == 0 {
                     continue;
                 }
-                terms.push(task.sum.div_scalar(float_of_usize(task.observed)));
-                count += 1;
+                terms.push(task.sum);
+                count += task.observed;
                 observed += task.observed;
             }
         }
@@ -1455,8 +1458,8 @@ impl Trainer {
                 if task.observed == 0 {
                     continue;
                 }
-                terms.push(task.sum.div_scalar(float_of_usize(task.observed)));
-                count += 1;
+                terms.push(task.sum);
+                count += task.observed;
                 observed += task.observed;
             }
         }
@@ -1643,7 +1646,9 @@ impl Weigh for Trainer {
     }
 }
 
-fn native_weights<'a>(domains: impl Iterator<Item = &'a Native>) -> Result<Vec<f32>, String> {
+fn native_weights<'a>(
+    domains: impl Iterator<Item = &'a Native>,
+) -> Result<(Vec<f32>, usize), String> {
     let mut tasks = Vec::new();
     for domain in domains {
         let first = domain.scope.first().ok_or("empty native scope")?;
@@ -1658,9 +1663,18 @@ fn native_weights<'a>(domains: impl Iterator<Item = &'a Native>) -> Result<Vec<f
         family.sort_unstable();
         tasks.push(((), family, first.one_in));
     }
-    trial_weights(&tasks, &mut std::collections::HashMap::new())
+    let mut families = std::collections::HashMap::new();
+    let weights = trial_weights(&tasks, &mut families)?;
+    let count: usize = families.values().map(BTreeMap::len).sum();
+    Ok((weights, count))
 }
 
+/// Unbiased per-trial-family weighting: within each `(kind, scope)` trial family, individual rows
+/// share total weight `1.0` proportionally to their inverse inclusion probability `one_in` (so a
+/// multi-action or multi-horizon observation never double-counts), while across the minibatch every
+/// distinct trial family carries equal unit weight `1.0` (divided by total batch families in
+/// `Trainer::fit`, preventing sparse settlement or 4-cell joint singletons from being amplified
+/// 60x-100x over dense price/fill families).
 fn trial_weights<K, S>(
     tasks: &[(K, S, u64)],
     families: &mut std::collections::HashMap<K, BTreeMap<S, u64>>,
@@ -1687,7 +1701,7 @@ where
         .map(|(kind, scope, one_in)| {
             let kind_families = families.get(kind).ok_or("kind registered above")?;
             let family = kind_families.get(scope).ok_or("family registered above")?;
-            Ok(float_of(*one_in) / float_of(*family) / float_of_usize(kind_families.len()))
+            Ok(float_of(*one_in) / float_of(*family))
         })
         .collect()
 }
@@ -1708,12 +1722,18 @@ mod tests {
         ];
         let mut families = std::collections::HashMap::new();
         let w = trial_weights(&tasks, &mut families).expect("weights");
+        let total_families: usize = families.values().map(BTreeMap::len).sum();
+        assert_eq!(total_families, 3);
         let close = |a: f32, b: f32| (a - b).abs() < 1e-6;
-        assert!(close(w[0], 1. / 3. / 2.) && close(w[1], w[0]) && close(w[2], w[0]));
-        assert!(close(w[3], 1. / 7. / 2.));
-        assert!(close(w[4], 6. / 7. / 2.));
+        // Family A (3 equal rows): each gets 1/3, summing to 1.0.
+        assert!(close(w[0], 1. / 3.) && close(w[1], w[0]) && close(w[2], w[0]));
+        // Family B (1 vs 6): weights 1/7 and 6/7, summing to 1.0.
+        assert!(close(w[3], 1. / 7.));
+        assert!(close(w[4], 6. / 7.));
+        // Singleton Family C (kind 1) gets unit weight 1.0 — equal to Family A and Family B
+        // (1/3 of batch after dividing by total_families, never 2x amplified!).
         assert!(close(w[5], 1.));
-        assert!(close(w[..5].iter().sum::<f32>(), 1.));
+        assert!(close(w.iter().sum::<f32>(), 3.));
         assert_eq!(families.len(), 2);
         let mut fresh = std::collections::HashMap::new();
         assert!(trial_weights(&[(0u8, 'A', 0u64)], &mut fresh).is_err());
