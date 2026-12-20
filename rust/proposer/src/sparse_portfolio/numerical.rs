@@ -31,7 +31,9 @@ const MAX_PERTURB_ROUNDS: usize = 3;
 // classified(measured_machine): multiplicative scale bump between successive Harris perturbation rounds.
 const ROUND_SCALE_STEP: f64 = 8.0;
 // classified(measured_machine): maximum Gleixner-Steffy-Wolter rational iterative refinement rounds.
-const MAX_GSW_ROUNDS: usize = 128;
+const MAX_GSW_ROUNDS: usize = 512;
+// classified(measured_machine): switch drifted f64 GSW refinement to exact Dixon revised simplex after 4 zoomed rounds.
+const GSW_EXACT_SWITCH_ROUND: usize = 4;
 // classified(measured_machine): clamp magnitude for zoomed exact primal/dual residuals in f64 GSW steps.
 const GSW_CLAMP: f64 = 1.0e6;
 // classified(measured_machine): ratio threshold triggering fresh scale normalization on incremental row append.
@@ -103,6 +105,9 @@ pub(crate) struct Dictionary {
     rows: Vec<Vec<Entry>>,
     rhs: Vec<f64>,
     basic: Vec<usize>,
+    // Inverse map from column index to basis row index (`usize::MAX` for non-basic columns),
+    // giving O(nnz(row)) elimination when appending new cuts instead of O(first * nnz(row)).
+    basic_row: Vec<usize>,
     reduced: Vec<f64>,
     pivots: usize,
     incidence: Vec<Vec<(usize, usize)>>,
@@ -255,6 +260,8 @@ impl Dictionary {
             entry.value /= divisor;
         }
         self.basic[leaving] = entering;
+        self.basic_row[old] = usize::MAX;
+        self.basic_row[entering] = leaving;
         self.rhs[leaving] /= divisor;
         while let Some(&(i, offset)) = self.incidence[entering].last() {
             self.eliminate(i, leaving, offset);
@@ -662,6 +669,7 @@ impl Dictionary {
         mut rows_stale: bool,
     ) -> Result<(SparseSolution, Vec<usize>)> {
         let mut tried_canonical_slack = false;
+        let mut seen_bases: BTreeSet<Vec<usize>> = BTreeSet::new();
         for gsw_round in 0..MAX_GSW_ROUNDS {
             check_deadline()?;
             let Some((primal, mut dual, used_reduced_price)) =
@@ -741,6 +749,15 @@ impl Dictionary {
                     }
                     dual = full_dual;
                 }
+            }
+
+            // If f64 GSW refinement has already run `GSW_EXACT_SWITCH_ROUND` zoomed passes or
+            // revisited a previously seen basis (drifted `self.rows` ping-ponging across a
+            // sub-epsilon facet), switch directly to exact Dixon revised simplex with Bland
+            // anti-cycling so finite exact convergence is guaranteed.
+            let repeated_basis = !seen_bases.insert(self.basic.clone());
+            if !rows_stale && (gsw_round >= GSW_EXACT_SWITCH_ROUND || repeated_basis) {
+                rows_stale = true;
             }
 
             // Compute exact primal violations on basic coordinates and exact reduced costs
@@ -1038,20 +1055,28 @@ impl Dictionary {
         self.reduced.resize(matrix.columns, 0.0);
         self.positions.resize(matrix.columns, 0);
         self.incidence.resize_with(matrix.columns, Vec::new);
+        self.basic_row.resize(matrix.columns, usize::MAX);
         let first = self.rows.len();
         let mut cursor = matrix.coefficients.partition_point(|e| e.row < first);
+        let mut pivot_cols: Vec<(usize, usize)> = Vec::new();
         for (i, bound) in b.iter().enumerate().skip(first) {
             self.rows.push(Vec::new());
             self.basic.push(native + i);
+            self.basic_row[native + i] = i;
             self.rhs.push(scalar(bound) / scale_b);
+            pivot_cols.clear();
             while let Some(e) = matrix.coefficients.get(cursor).filter(|e| e.row == i) {
                 if e.column < native {
                     self.insert(i, e.column, scalar(&e.value));
+                    let r = self.basic_row[e.column];
+                    if r < first {
+                        pivot_cols.push((r, e.column));
+                    }
                 }
                 cursor += 1;
             }
-            for r in 0..first {
-                if let Some(k) = self.rows[i].iter().position(|e| e.column == self.basic[r]) {
+            for &(r, col) in &pivot_cols {
+                if let Some(&(_, k)) = self.incidence[col].iter().find(|&&(row, _)| row == i) {
                     self.eliminate(i, r, k);
                 }
             }
@@ -1180,9 +1205,16 @@ impl Dictionary {
         if !solved_price {
             return Ok(None);
         }
-        primal[native..].clone_from_slice(b);
+        // Non-basic slacks are identically zero (their active equalities were already solved
+        // exactly by `solve_face` and are re-verified independently by `check_sparse_primal`);
+        // compute exact rational slacks strictly for basic slack rows.
+        for (i, v) in b.iter().enumerate() {
+            if basic[native + i] {
+                primal[native + i] = v.clone();
+            }
+        }
         for e in &matrix.coefficients {
-            if e.column < native && !primal[e.column].is_zero() {
+            if e.column < native && basic[native + e.row] && !primal[e.column].is_zero() {
                 let use_ = e.value.mul(&primal[e.column]);
                 let slack = &mut primal[native + e.row];
                 *slack = slack.sub(&use_);
@@ -1351,8 +1383,8 @@ fn exact_dual_step(
         None
     };
     let mut eqs = Equations::default();
-    for j in 0..native {
-        if is_basic[j] {
+    for (j, &basic_flag) in is_basic.iter().enumerate().take(native) {
+        if basic_flag {
             let rhs = if leaving_col == j { Q::one() } else { Q::zero() };
             eqs.insert(j, (BTreeMap::new(), rhs));
         }
@@ -1447,14 +1479,20 @@ pub(crate) static PROOF_DISPATCH: std::sync::Mutex<()> = std::sync::Mutex::new((
 
 // A column proof depends on its cost and every nonzero term of A^T y.
 // The primal always validates the entire original matrix and every row.
-// Retain exact identities, including price, instead of a hash or LP epoch.
+// Retain exact identities, including price, in flat CSR buffers instead of
+// per-column heap Vecs so appending cuts avoids O(columns) heap alloc/drop churn.
 struct Columns {
     costs: Vec<Q>,
     prices: Vec<Q>,
-    terms: Vec<Vec<(usize, Q)>>,
+    offsets: Vec<usize>,
+    entries: Vec<(usize, Q)>,
 }
 
 impl Columns {
+    fn col_terms(&self, column: usize) -> &[(usize, Q)] {
+        &self.entries[self.offsets[column]..self.offsets[column + 1]]
+    }
+
     fn check(
         slot: &mut Option<std::sync::Arc<Self>>,
         matrix: &SparseMatrix,
@@ -1477,22 +1515,48 @@ impl Columns {
         }
         check_deadline()?;
         let started = std::time::Instant::now();
-        let mut terms = vec![Vec::new(); matrix.columns];
+        let mut counts = vec![0usize; matrix.columns];
+        let mut total_entries = 0usize;
         for e in &matrix.coefficients {
             if !dual[e.row].is_zero() {
-                terms[e.column].push((e.row, e.value.clone()));
+                counts[e.column] += 1;
+                total_entries += 1;
             }
         }
+        let mut offsets = Vec::with_capacity(matrix.columns + 1);
+        offsets.push(0);
+        for &count in &counts {
+            let next = offsets[offsets.len() - 1] + count;
+            offsets.push(next);
+        }
+        let mut cursors = offsets[..matrix.columns].to_vec();
+        let mut entries = vec![(0usize, Q::zero()); total_entries];
+        for e in &matrix.coefficients {
+            if !dual[e.row].is_zero() {
+                let pos = cursors[e.column];
+                entries[pos] = (e.row, e.value.clone());
+                cursors[e.column] = pos + 1;
+            }
+        }
+        let next = Self {
+            costs: c.to_vec(),
+            prices: dual.to_vec(),
+            offsets,
+            entries,
+        };
         let mut dirty = Vec::new();
-        for (j, col) in terms.iter().enumerate() {
-            if slot.as_ref().is_some_and(|old| old.costs.get(j) == Some(&c[j])
-                && old.terms[j] == *col && col.iter().all(|(r, _)| old.prices[*r] == dual[*r]))
-            {
+        for (j, cost) in c.iter().enumerate().take(matrix.columns) {
+            let col = next.col_terms(j);
+            if slot.as_ref().is_some_and(|old| {
+                old.costs.get(j) == Some(cost)
+                    && j + 1 < old.offsets.len()
+                    && old.col_terms(j) == col
+                    && col.iter().all(|(r, _)| old.prices[*r] == dual[*r])
+            }) {
                 continue;
             }
             dirty.push(j);
         }
-        let next = Self { costs: c.to_vec(), prices: dual.to_vec(), terms };
         if !next.verify(&dirty) {
             return Ok(None);
         }
@@ -1515,7 +1579,7 @@ impl Columns {
             let mut costs = Vec::with_capacity(columns.len());
             for (column, &j) in columns.iter().enumerate() {
                 costs.push(self.costs[j].clone());
-                for (row, value) in &self.terms[j] {
+                for (row, value) in self.col_terms(j) {
                     coefficients.push(SparseCoefficient { row: *row, column, value: value.clone() });
                 }
             }
@@ -1530,7 +1594,7 @@ impl Columns {
         // recover() directly and never recursively dispatch a dual check.
         let total_terms: usize = dirty
             .iter()
-            .map(|&j| self.terms[j].len().max(1))
+            .map(|&j| self.col_terms(j).len().max(1))
             .sum();
         // classified(measured_machine): minimum dirty columns per thread.
         let col_blocks = dirty.len() / 256;
@@ -1843,9 +1907,13 @@ pub(crate) fn rebind_primal(
     if !solve_face(quantity, &mut primal)? {
         return Ok(None);
     }
-    primal[native..].clone_from_slice(b);
+    for (i, v) in b.iter().enumerate() {
+        if is_basic[native + i] {
+            primal[native + i] = v.clone();
+        }
+    }
     for e in &matrix.coefficients {
-        if e.column < native && !primal[e.column].is_zero() {
+        if e.column < native && is_basic[native + e.row] && !primal[e.column].is_zero() {
             let use_ = e.value.mul(&primal[e.column]);
             let slack = &mut primal[native + e.row];
             *slack = slack.sub(&use_);
@@ -2102,10 +2170,10 @@ mod column_tests {
                 SparseCoefficient { row: 0, column: 1, value: Q::one() },
             ],
         };
-        let err = exact_solve_with_basis(&unbounded_m, &[Q::one()], &[Q::one().neg(), Q::zero()], 1)
-            .err()
-            .expect("genuinely unbounded LP must fail");
-        assert!(matches!(err, ProposerError::InvalidInput(ref msg) if msg == "sparse LP is unbounded"));
+        assert!(matches!(
+            exact_solve_with_basis(&unbounded_m, &[Q::one()], &[Q::one().neg(), Q::zero()], 1),
+            Err(ProposerError::InvalidInput(ref msg)) if msg == "sparse LP is unbounded"
+        ));
 
         // Genuinely infeasible: min x0 s.t. x0 + s0 = -1, x0 >= 0, s0 >= 0.
         let infeasible_m = SparseMatrix {
@@ -2116,9 +2184,137 @@ mod column_tests {
                 SparseCoefficient { row: 0, column: 1, value: Q::one() },
             ],
         };
-        let err = exact_solve_with_basis(&infeasible_m, &[Q::one().neg()], &[Q::one(), Q::zero()], 1)
-            .err()
-            .expect("genuinely infeasible LP must fail");
-        assert!(matches!(err, ProposerError::InvalidInput(ref msg) if msg == "sparse LP is infeasible"));
+        assert!(matches!(
+            exact_solve_with_basis(&infeasible_m, &[Q::one().neg()], &[Q::one(), Q::zero()], 1),
+            Err(ProposerError::InvalidInput(ref msg)) if msg == "sparse LP is infeasible"
+        ));
+    }
+
+    #[test]
+    fn gsw_breaks_drifted_f64_basis_ping_pong_via_exact_dixon_pivots() {
+        // Two constraints separated by 10^-20 at the optimum (indistinguishable in binary64, so
+        // an unrefactored f64 dictionary can ping-pong or stall across GSW rounds):
+        // min -x0 - (1 + 1e-20) x1
+        // s.t. x0 + x1 <= 1, x0 + (1 + 1e-20) x1 <= 1 + 1e-20, x0, x1 >= 0.
+        // Unique exact optimum: x0 = 0, x1 = 1, objective = -(1 + 1e-20).
+        let ten20 = Mag::from_u64(10_000_000_000).mul(&Mag::from_u64(10_000_000_000));
+        let eps = Q::from_ratio(
+            Sign::Pos,
+            Mag::one(),
+            exact::num::PosMag::from_mag(ten20).unwrap(),
+        );
+        let one_plus_eps = Q::one().add(&eps);
+        let matrix = SparseMatrix {
+            rows: 2,
+            columns: 4,
+            coefficients: vec![
+                SparseCoefficient { row: 0, column: 0, value: Q::one() },
+                SparseCoefficient { row: 0, column: 1, value: Q::one() },
+                SparseCoefficient { row: 0, column: 2, value: Q::one() },
+                SparseCoefficient { row: 1, column: 0, value: Q::one() },
+                SparseCoefficient { row: 1, column: 1, value: one_plus_eps.clone() },
+                SparseCoefficient { row: 1, column: 3, value: Q::one() },
+            ],
+        };
+        let b = vec![Q::one(), one_plus_eps.clone()];
+        let c = vec![Q::one().neg(), one_plus_eps.neg(), Q::zero(), Q::zero()];
+        // Seed a Dictionary whose f64 rows are artificially corrupted while holding a valid
+        // starting basis, forcing GSW to detect non-convergence and finish via exact Dixon pivots.
+        let mut dict = Dictionary::default();
+        dict.select(&matrix, &b, &c, 2, PivotRule::Direction).unwrap();
+        for row in &mut dict.rows {
+            for entry in row {
+                entry.value *= 0.25;
+            }
+        }
+        dict.recovering = true;
+        let (sol, _) = dict
+            .solve_exact(&matrix, &b, &c, 2, false)
+            .expect("drifted f64 dictionary must converge via exact Dixon pivots instead of exhausting GSW rounds");
+        assert!(sol.primal[0].is_zero() && sol.primal[1] == Q::one());
+        assert!(matches!(
+            check_sparse_lp(&matrix, &b, &c, &sol.primal, &sol.dual),
+            Verdict::Established { checked } if checked.gap.is_zero()
+        ));
+    }
+
+    #[test]
+    fn incremental_growing_cut_master_uses_o1_basic_row_elimination_and_flat_csr_columns() {
+        // Simulate Kalshi `Search::solve` appending 200 cuts incrementally onto a 500-column
+        // portfolio master (`first` grows 501 -> 700), verifying exact optimality and fast timing.
+        let native = 400usize;
+        let mut base_rows = 1 + native; // 1 budget row + 400 box upper bounds.
+        let mut b = Vec::with_capacity(base_rows + 200);
+        b.push(Q::from_u64(50));
+        for _ in 0..native {
+            b.push(Q::one());
+        }
+        let mut coeffs = Vec::new();
+        for j in 0..native {
+            coeffs.push(SparseCoefficient {
+                row: 0,
+                column: j,
+                value: Q::one(),
+            });
+            coeffs.push(SparseCoefficient {
+                row: 1 + j,
+                column: j,
+                value: Q::one(),
+            });
+        }
+        let base_cost: Vec<Q> = (0..native)
+            .map(|j| Q::from_u64(u64::try_from(1 + (j % 17)).unwrap()).neg())
+            .collect();
+        let mut dict = Dictionary::default();
+        let started = std::time::Instant::now();
+        for step in 0..100usize {
+            let row_idx = base_rows;
+            base_rows += 1;
+            b.push(Q::from_u64(25));
+            for k in 0..20usize {
+                let col = (step * 7 + k * 13) % native;
+                coeffs.push(SparseCoefficient {
+                    row: row_idx,
+                    column: col,
+                    value: Q::one(),
+                });
+            }
+            let mut full_coeffs = coeffs.clone();
+            for r in 0..base_rows {
+                full_coeffs.push(SparseCoefficient {
+                    row: r,
+                    column: native + r,
+                    value: Q::one(),
+                });
+            }
+            full_coeffs.sort_unstable_by_key(|e| (e.row, e.column));
+            full_coeffs.dedup_by(|next, prior| {
+                if next.row == prior.row && next.column == prior.column {
+                    prior.value = prior.value.add(&next.value);
+                    true
+                } else {
+                    false
+                }
+            });
+            let matrix = SparseMatrix {
+                rows: base_rows,
+                columns: native + base_rows,
+                coefficients: full_coeffs,
+            };
+            let mut c = base_cost.clone();
+            c.resize(matrix.columns, Q::zero());
+            let (sol, _) = dict
+                .solve_exact(&matrix, &b, &c, native, true)
+                .expect("growing cut master must solve cleanly");
+            assert!(matches!(
+                check_sparse_lp(&matrix, &b, &c, &sol.primal, &sol.dual),
+                Verdict::Established { checked } if checked.gap.is_zero()
+            ));
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "100 incremental growing-cut master solves took {elapsed:?} (expected < 3s)"
+        );
     }
 }

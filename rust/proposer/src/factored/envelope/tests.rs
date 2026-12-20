@@ -832,9 +832,16 @@ fn interrupted_second_cut_keeps_the_uninterrupted_tied_vertex() {
     let node = Node { lower: held.clone(), upper: cap.clone() };
     let run = |interrupt: bool, skip_first: bool| {
         let tolerance = Q::one();
-        let cut = |height, flow| Cut {
+        let cut = |height, flow: Vec<Q>| Cut {
             world: FactoredPoint { worlds: vec![], fills: vec![] },
-            activity: vec![], height, flow,
+            activity_nz: vec![],
+            height,
+            neg_flow_nz: flow
+                .into_iter()
+                .enumerate()
+                .filter(|(_, v)| !v.is_zero())
+                .map(|(j, v)| (j, v.neg()))
+                .collect(),
         };
         let mut search = Search {
             problem: &p, hold: &held, cuts: vec![cut(Q::zero(), cap.clone())],

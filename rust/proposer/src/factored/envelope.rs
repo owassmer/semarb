@@ -60,11 +60,25 @@ struct Node {
 }
 
 // A row is a bound on the common normalization minus its free offset.
+// Retain only nonzero coefficients (with flow pre-negated for master insertion)
+// so growing-cut master rebuilds never allocate, negate, or dot zero entries.
 struct Cut {
     world: FactoredPoint,
-    activity: Vec<Q>,
-    flow: Vec<Q>,
+    activity_nz: Vec<(usize, Q)>,
+    neg_flow_nz: Vec<(usize, Q)>,
     height: Q,
+}
+
+fn dot_neg_flow(neg_flow_nz: &[(usize, Q)], x: &[Q]) -> Q {
+    let mut sum = Q::zero();
+    for (j, neg_a) in neg_flow_nz {
+        if let Some(xj) = x.get(*j) {
+            if !xj.is_zero() {
+                sum = sum.sub(&neg_a.mul(xj));
+            }
+        }
+    }
+    sum
 }
 
 // The least common denominator grows only when a new factor is needed.
@@ -258,14 +272,21 @@ fn tangent(
         .sub(&Q::one())
         .add(&q_div(&base, at)?)
         .sub(&baseline.lower);
-    let flow = cash(d, &world)
-        .iter()
-        .map(|v| q_div(v, at))
+    let neg_flow_nz: Vec<(usize, Q)> = cash(d, &world)
+        .into_iter()
+        .enumerate()
+        .filter(|(_, v)| !v.is_zero())
+        .map(|(j, v)| Ok((j, q_div(&v, at)?.neg())))
         .collect::<Result<_>>()?;
+    let activity_nz: Vec<(usize, Q)> = activity
+        .into_iter()
+        .enumerate()
+        .filter(|(_, v)| !v.is_zero())
+        .collect();
     Ok(Cut {
         world,
-        activity,
-        flow,
+        activity_nz,
+        neg_flow_nz,
         height,
     })
 }
@@ -311,22 +332,45 @@ impl Rows {
         let t = n + d.bounds.len();
         let native = t + 2;
         let first = self.rhs.len();
+        let has_nonzero_x = x0.is_some_and(|x| x.iter().any(|v| !v.is_zero()));
         let mut shift = Q::zero();
         for cut in cuts {
             let i = if let Some(x) = x0 {
-                self.push(cut.height.add(&q_dot(x, &cut.flow)?))
+                if has_nonzero_x {
+                    self.push(cut.height.add(&dot_neg_flow(&cut.neg_flow_nz, x)))
+                } else {
+                    self.push(cut.height.clone())
+                }
             } else {
                 self.push(Q::zero())
             };
             shift = shift.min(&self.rhs[i]);
-            for (j, a) in cut.flow.iter().take(n).enumerate() {
-                self.add(i, j, a.neg());
+            for (j, neg_a) in &cut.neg_flow_nz {
+                if *j < n {
+                    self.entries.push(SparseCoefficient {
+                        row: i,
+                        column: *j,
+                        value: neg_a.clone(),
+                    });
+                }
             }
-            for (j, a) in cut.activity.iter().enumerate() {
-                self.add(i, n + j, a.clone());
+            for (j, a) in &cut.activity_nz {
+                self.entries.push(SparseCoefficient {
+                    row: i,
+                    column: n + *j,
+                    value: a.clone(),
+                });
             }
-            self.add(i, t, Q::one());
-            self.add(i, t + 1, Q::one().neg());
+            self.entries.push(SparseCoefficient {
+                row: i,
+                column: t,
+                value: Q::one(),
+            });
+            self.entries.push(SparseCoefficient {
+                row: i,
+                column: t + 1,
+                value: Q::one().neg(),
+            });
         }
         let shift = basis.shift.get_or_insert(shift).clone();
         for b in &mut self.rhs[first..] {
@@ -603,21 +647,29 @@ impl Search<'_> {
             rhs: p.portfolio_b.copy_rows(),
             ..Rows::default()
         };
+        let has_nonzero_lower = node.lower.iter().any(|v| !v.is_zero());
         for e in &p.portfolio_a.coefficients {
             if e.column < n {
                 if e.value.is_negative() {
                     return Err(invalid("reservation row has negative resource use"));
                 }
-                rows.rhs[e.row] = rows.rhs[e.row].sub(&e.value.mul(&node.lower[e.column]));
+                if has_nonzero_lower && !node.lower[e.column].is_zero() {
+                    rows.rhs[e.row] = rows.rhs[e.row].sub(&e.value.mul(&node.lower[e.column]));
+                }
                 rows.add(e.row, e.column, e.value.clone());
             }
         }
         for (j, (lo, hi)) in node.lower.iter().zip(&node.upper).enumerate() {
-            let i = rows.push(hi.sub(lo));
+            let i = rows.push(if lo.is_zero() { hi.clone() } else { hi.sub(lo) });
             rows.add(i, j, Q::one());
         }
         for (loss, budget) in &self.solvency {
-            let i = rows.push(budget.sub(&q_dot(loss, &node.lower)?));
+            let rhs = if has_nonzero_lower {
+                budget.sub(&q_dot(loss, &node.lower)?)
+            } else {
+                budget.clone()
+            };
+            let i = rows.push(rhs);
             for (j, v) in loss.iter().enumerate() {
                 rows.add(i, j, v.clone());
             }
@@ -731,7 +783,7 @@ impl Search<'_> {
                 if q_lt(
                     &next
                         .height
-                        .add(&q_dot(&next.flow, x)?)
+                        .add(&dot_neg_flow(&next.neg_flow_nz, x))
                         .sub(&q_dot(&rows, y)?),
                     &normalization,
                 ) {
