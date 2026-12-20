@@ -100,8 +100,8 @@ pub(crate) fn dyadic_unit(value: f64) -> Q {
     const HIDDEN: u64 = 1_u64 << MANTISSA_BITS;
     // classified(wire_fact): bit width of u64.
     const U64_BITS: u32 = 64;
-    // classified(measured_machine): quantize f64 separator hints to 2^-16 dyadic grid (1-limb rationals).
-    const GRID_BITS: u32 = 16;
+    // classified(measured_machine): quantize f64 separator hints to 2^-28 dyadic grid (1-limb rationals, ~3.7e-9 resolution so 150-row phase_one sums stay separated in f64).
+    const GRID_BITS: u32 = 28;
     let bits = value.to_bits();
     let exp = u32::try_from((bits >> MANTISSA_BITS) & EXP_MASK).expect("11-bit exponent fits u32");
     if exp + GRID_BITS < BIAS {
@@ -1119,7 +1119,7 @@ impl Dictionary {
         native: usize,
         rule: PivotRule,
     ) -> Result<OptOutcome> {
-        if self.perturbed {
+        if self.perturbed && self.perturb_round >= MAX_PERTURB_ROUNDS {
             let factor = self.perturb_factor;
             self.reset_preserving_cache(factor);
         }
@@ -1218,7 +1218,7 @@ impl Dictionary {
         let native = t + SPLIT_COLS;
         let total_rows = t + cut_rows.len();
         let total_cols = native + total_rows;
-        if self.perturbed || self.rows.len() > total_rows || self.rows.len() < t {
+        if self.rows.len() > total_rows || self.rows.len() < t {
             self.reset_preserving_cache(1.0);
         }
         let fresh = self.rows.is_empty();
@@ -1278,8 +1278,16 @@ impl Dictionary {
                 self.infeasible.insert((native + i, i));
             }
         }
+        if !fresh && self.perturb_round >= MAX_PERTURB_ROUNDS {
+            self.perturb_round = 0;
+        }
         if self.optimize(PivotRule::Direction)? != OptOutcome::Optimal {
-            return Ok(None);
+            if fresh {
+                return Ok(None);
+            }
+            // Retry once from a clean unperturbed dictionary if warm basis drifted.
+            self.reset_preserving_cache(1.0);
+            return self.solve_f64_separator(t, cut_rows);
         }
         let mut y = vec![0.0; t];
         let mut z_pos = 0.0;

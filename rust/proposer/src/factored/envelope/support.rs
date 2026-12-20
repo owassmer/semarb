@@ -1151,15 +1151,16 @@ pub(super) fn reconstruct(
 enum Coupling {
     Infeasible,
     Witness(Support),
-    Separate(Support),
+    Separate,
 }
 
 enum Relaxed {
     Infeasible,
     Witness(Support),
     Seed(Support),
-    Unknown,
 }
+
+type ScopePointItem = (usize, Vec<bool>, Q);
 
 /// Precomputed exact per-scope and per-atom expected row activities for an initial feasible
 /// outer-relaxation distribution `μ_0`, enabling `O(|priced_scopes| + |touched_atoms|)` exact
@@ -1494,35 +1495,472 @@ fn expand_seed_dists(
     couple(contact, parts)
 }
 
-/// Exact outer-relaxation LP including `d.atoms` (Fréchet upper / Boole lower bounds in
-/// `direction::price_worlds`), solved numerically with `PivotRule::Direction` and verified
-/// in exact rational arithmetic.
-/// - Nonzero optimum proves true joint infeasibility (outer relaxation is empty).
-/// - Zero optimum whose reconstructed common-uniform coupling passes `meets_rows` is an
-///   exact kernel-certified feasible law.
-/// - Otherwise returns reconstructed support points to warm-seed cutting-plane separation.
+/// Exact quotient-block LP for `phase_one` including `d.atoms`:
+/// - Partitions scopes into atom-connected components `C_g` and quotients each scope's worlds by
+///   the exact equivalence classes of `WorldTest`s touching it (collapsing e.g. 600-world scopes
+///   tested on one binary claim to `K_s = 2` classes).
+/// - For every atom-connected component with `prod_{s in C_g} K_s <= MAX_EXACT_ATOM_STATES`,
+///   encodes its EXACT joint marginal polytope linked to single-scope world/fill marginals with
+///   zero Cartesian blowup over legs or untested worlds — solving multi-cluster coupled domains in
+///   one sparse LP with zero cutting-plane iterations.
+/// - For larger components (`prod K_s > MAX_EXACT_ATOM_STATES`), retains the sound Fréchet/Boole
+///   outer relaxation so nonzero optimum ALWAYS proves true joint infeasibility and zero optimum
+///   either returns an exact kernel-certified `Witness` or a tight `Seed` for cutting planes.
 fn linear_relaxed(d: &FactoredDomain) -> Result<Relaxed> {
+    if d.scopes.iter().any(|s| s.worlds == 0) {
+        return Ok(Relaxed::Infeasible);
+    }
+    // classified(measured_machine): max joint atom-equivalence-class tuples to encode exactly in one sparse LP (covers up to 6 coupled binary atom-test scopes per cluster).
+    const MAX_EXACT_ATOM_STATES: usize = 64;
+
+    let n_scopes = d.scopes.len();
     let suffix = match fill_orientations(d) {
         Some(ends) => ends,
         None => d.scopes.iter().map(|s| vec![false; s.legs.len()]).collect(),
     };
+
+    // Partition scopes strictly by multi-scope `d.atoms` (single-scope atoms attach directly to
+    // their scope's `world_rows` with zero auxiliary variables).
+    let mut parent: Vec<usize> = (0..n_scopes).collect();
+    let mut single_scope_atoms: Vec<Vec<usize>> = vec![Vec::new(); n_scopes];
+    let mut multi_atom_indices: Vec<usize> = Vec::new();
+    let mut empty_test_atoms: Vec<usize> = Vec::new();
+    for (a_idx, atom) in d.atoms.iter().enumerate() {
+        match atom.tests.as_slice() {
+            [] => empty_test_atoms.push(a_idx),
+            [only] => single_scope_atoms[only.scope].push(a_idx),
+            [first, rest @ ..] => {
+                multi_atom_indices.push(a_idx);
+                for test in rest {
+                    let ra = root(&mut parent, first.scope);
+                    let rb = root(&mut parent, test.scope);
+                    parent[rb] = ra;
+                }
+            }
+        }
+    }
+    let mut comp_scopes_map: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for s in 0..n_scopes {
+        comp_scopes_map.entry(root(&mut parent, s)).or_default().push(s);
+    }
+    let comp_scopes: Vec<Vec<usize>> = comp_scopes_map.into_values().collect();
+    let mut scope_to_comp = vec![0usize; n_scopes];
+    for (g, comp) in comp_scopes.iter().enumerate() {
+        for &s in comp {
+            scope_to_comp[s] = g;
+        }
+    }
+    let mut comp_atoms: Vec<Vec<usize>> = vec![Vec::new(); comp_scopes.len()];
+    for a_idx in multi_atom_indices {
+        let g = scope_to_comp[d.atoms[a_idx].tests[0].scope];
+        comp_atoms[g].push(a_idx);
+    }
+
+    // Quotient each scope in a multi-scope atom component by its distinct `WorldTest` world sets.
+    let mut scope_classes: Vec<Vec<usize>> = vec![Vec::new(); n_scopes];
+    let mut scope_class_count: Vec<usize> = vec![0usize; n_scopes];
+    // For each atom `a_idx`, store `Vec<(pos_in_comp, Vec<bool> /* class -> matches */)>`.
+    let mut atom_class_tests: Vec<Vec<(usize, Vec<bool>)>> = vec![Vec::new(); d.atoms.len()];
+    let mut comp_exact: Vec<bool> = vec![false; comp_scopes.len()];
+
+    for (g, comp) in comp_scopes.iter().enumerate() {
+        if comp_atoms[g].is_empty() || !empty_test_atoms.is_empty() {
+            continue;
+        }
+        let mut tests_by_pos: Vec<Vec<&[usize]>> = vec![Vec::new(); comp.len()];
+        for &a_idx in &comp_atoms[g] {
+            for test in &d.atoms[a_idx].tests {
+                let pos = comp.binary_search(&test.scope).expect("atom scope in component");
+                let list = &mut tests_by_pos[pos];
+                if !list.contains(&test.worlds.as_slice()) {
+                    list.push(test.worlds.as_slice());
+                }
+            }
+        }
+        let mut product: Option<usize> = Some(1usize);
+        let mut local_classes: Vec<(Vec<usize>, usize)> = Vec::with_capacity(comp.len());
+        for (pos, &s) in comp.iter().enumerate() {
+            let worlds = d.scopes[s].worlds;
+            let tests = &tests_by_pos[pos];
+            let mut sig_to_class: BTreeMap<Vec<bool>, usize> = BTreeMap::new();
+            let mut class_of_w = Vec::with_capacity(worlds);
+            for w in 0..worlds {
+                let sig: Vec<bool> = tests
+                    .iter()
+                    .map(|set| set.binary_search(&w).is_ok())
+                    .collect();
+                let next_id = sig_to_class.len();
+                let cid = *sig_to_class.entry(sig).or_insert(next_id);
+                class_of_w.push(cid);
+            }
+            let k_count = sig_to_class.len();
+            product = product.and_then(|acc| acc.checked_mul(k_count));
+            local_classes.push((class_of_w, k_count));
+        }
+        if product.is_some_and(|p| p > 0 && p <= MAX_EXACT_ATOM_STATES) {
+            comp_exact[g] = true;
+            for (pos, &s) in comp.iter().enumerate() {
+                scope_classes[s] = std::mem::take(&mut local_classes[pos].0);
+                scope_class_count[s] = local_classes[pos].1;
+            }
+            for &a_idx in &comp_atoms[g] {
+                let mut per_test = Vec::with_capacity(d.atoms[a_idx].tests.len());
+                for test in &d.atoms[a_idx].tests {
+                    let s = test.scope;
+                    let pos = comp.binary_search(&s).expect("atom scope in component");
+                    let k_count = scope_class_count[s];
+                    let mut mask = vec![false; k_count];
+                    for (w, &cid) in scope_classes[s].iter().enumerate() {
+                        if test.worlds.binary_search(&w).is_ok() {
+                            mask[cid] = true;
+                        }
+                    }
+                    per_test.push((pos, mask));
+                }
+                atom_class_tests[a_idx] = per_test;
+            }
+        }
+    }
+
+    // Build unified sparse dual LP: `y_r` in `[0, 1]` with cost `-b_r`, plus exact quotient-block
+    // tables for every exact component and Fréchet/Boole outer relaxation for any non-exact one.
     let mut matrix = Rows::default();
     for r in 0..d.bounds.len() {
         let i = matrix.push(Q::one());
         matrix.add(i, r, Q::one());
     }
-    let mut cost = Vec::new();
-    let events = direction::price_worlds(&mut matrix, &mut cost, d, None)?;
+    let mut cost: Vec<Q> = d.bounds.iter().map(Q::neg).collect();
+    let mut world_rows: Vec<Vec<usize>> = Vec::with_capacity(n_scopes);
+    let mut scope_alphas: Vec<Vec<usize>> = vec![Vec::new(); n_scopes];
+
+    for (s, scope) in d.scopes.iter().enumerate() {
+        check_deadline()?;
+        let g = scope_to_comp[s];
+        let is_exact = comp_exact[g];
+        let offset = if is_exact {
+            let mut cols = Vec::with_capacity(scope_class_count[s]);
+            for _ in 0..scope_class_count[s] {
+                let col = cost.len();
+                cost.extend([Q::zero(), Q::zero()]);
+                cols.push(col);
+            }
+            scope_alphas[s] = cols;
+            0usize
+        } else {
+            let col = cost.len();
+            cost.extend([Q::one().neg(), Q::one()]);
+            col
+        };
+        let mut events = Vec::with_capacity(scope.worlds);
+        let mut terms = scope.terms.iter().peekable();
+        for w in 0..scope.worlds {
+            let event = matrix.push(Q::zero());
+            events.push(event);
+            if is_exact {
+                let alpha = scope_alphas[s][scope_classes[s][w]];
+                matrix.add(event, alpha, Q::one());
+                matrix.add(event, alpha + 1, Q::one().neg());
+            } else {
+                matrix.add(event, offset, Q::one());
+                matrix.add(event, offset + 1, Q::one().neg());
+            }
+            let mut fills = Vec::with_capacity(scope.legs.len());
+            for _ in &scope.legs {
+                let slack = cost.len();
+                cost.push(Q::zero());
+                matrix.add(event, slack, Q::one());
+                let row = matrix.push(Q::zero());
+                fills.push(row);
+                matrix.add(row, slack, Q::one().neg());
+            }
+            while let Some(t) = terms.next_if(|t| t.world == w) {
+                let price = t.row;
+                match t.legs.as_slice() {
+                    [] => matrix.add(event, price, t.coefficient.clone()),
+                    [leg] => matrix.add(fills[*leg], price, t.coefficient.clone()),
+                    legs if t.coefficient.is_positive() => {
+                        let bound = matrix.push(Q::zero());
+                        matrix.add(bound, price, t.coefficient.clone());
+                        for &leg in legs {
+                            let share = cost.len();
+                            cost.push(Q::zero());
+                            matrix.add(bound, share, Q::one().neg());
+                            matrix.add(fills[leg], share, Q::one());
+                        }
+                    }
+                    legs => {
+                        let bound = matrix.push(Q::zero());
+                        let overlap = cost.len();
+                        cost.push(Q::zero());
+                        matrix.add(bound, price, t.coefficient.clone());
+                        matrix.add(bound, overlap, Q::one());
+                        for (i, &leg) in legs.iter().enumerate() {
+                            if i != 0 {
+                                matrix.add(event, overlap, Q::one());
+                            }
+                            matrix.add(fills[leg], overlap, Q::one().neg());
+                        }
+                    }
+                }
+            }
+        }
+        // Attach single-scope atoms directly onto their matching world rows (exact for any W_s).
+        for &a_idx in &single_scope_atoms[s] {
+            let atom = &d.atoms[a_idx];
+            for &w in &atom.tests[0].worlds {
+                matrix.add(events[w], atom.row, atom.coefficient.clone());
+            }
+        }
+        world_rows.push(events);
+    }
+
+    let mut exact_joint_rows: Vec<Vec<(Vec<usize>, usize)>> = vec![Vec::new(); comp_scopes.len()];
+    for (g, comp) in comp_scopes.iter().enumerate() {
+        check_deadline()?;
+        if comp_atoms[g].is_empty() {
+            continue;
+        }
+        if comp_exact[g] {
+            let t_g = cost.len();
+            cost.extend([Q::one().neg(), Q::one()]);
+            let counts: Vec<usize> = comp.iter().map(|&s| scope_class_count[s]).collect();
+            let mut tuple = vec![0usize; comp.len()];
+            let mut rows_out = Vec::new();
+            loop {
+                let row = matrix.push(Q::zero());
+                matrix.add(row, t_g, Q::one());
+                matrix.add(row, t_g + 1, Q::one().neg());
+                for (pos, &s) in comp.iter().enumerate() {
+                    let alpha = scope_alphas[s][tuple[pos]];
+                    matrix.add(row, alpha, Q::one().neg());
+                    matrix.add(row, alpha + 1, Q::one());
+                }
+                for &a_idx in &comp_atoms[g] {
+                    if atom_class_tests[a_idx]
+                        .iter()
+                        .all(|(pos, mask)| mask[tuple[*pos]])
+                    {
+                        let atom = &d.atoms[a_idx];
+                        matrix.add(row, atom.row, atom.coefficient.clone());
+                    }
+                }
+                rows_out.push((tuple.clone(), row));
+                let mut pos = comp.len();
+                while pos > 0 {
+                    pos -= 1;
+                    tuple[pos] += 1;
+                    if tuple[pos] < counts[pos] {
+                        break;
+                    }
+                    tuple[pos] = 0;
+                    if pos == 0 {
+                        pos = usize::MAX;
+                        break;
+                    }
+                }
+                if pos == usize::MAX {
+                    break;
+                }
+            }
+            exact_joint_rows[g] = rows_out;
+        } else {
+            for &a_idx in &comp_atoms[g] {
+                let atom = &d.atoms[a_idx];
+                let price = atom.row;
+                if atom.coefficient.is_positive() {
+                    let balance = matrix.push(Q::zero());
+                    matrix.add(balance, price, atom.coefficient.clone());
+                    for test in &atom.tests {
+                        let shadow = cost.len();
+                        cost.push(Q::zero());
+                        matrix.add(balance, shadow, Q::one().neg());
+                        for &world in &test.worlds {
+                            matrix.add(world_rows[test.scope][world], shadow, Q::one());
+                        }
+                    }
+                } else {
+                    cost[price] = cost[price].add(&atom.coefficient);
+                    for test in &atom.tests {
+                        for (world, &row) in world_rows[test.scope].iter().enumerate() {
+                            if test.worlds.binary_search(&world).is_err() {
+                                matrix.add(row, price, atom.coefficient.neg());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for a_idx in empty_test_atoms {
+        let atom = &d.atoms[a_idx];
+        let price = atom.row;
+        if atom.coefficient.is_positive() {
+            let balance = matrix.push(Q::zero());
+            matrix.add(balance, price, atom.coefficient.clone());
+        } else {
+            cost[price] = cost[price].add(&atom.coefficient);
+        }
+    }
+
     let native = cost.len();
     let (a, b, c) = matrix.standard(cost);
-    let Some(lp) = crate::sparse_portfolio::numerical::checked_face(&a, &b, &c, native, false)?
-    else {
-        return Ok(Relaxed::Unknown);
+    let lp = match crate::sparse_portfolio::numerical::checked_face(&a, &b, &c, native, false)? {
+        Some(face) => face,
+        None => GrowingMaster::default().solve(&a, &b, &c, native)?,
     };
     if !lp.objective.is_zero() {
         return Ok(Relaxed::Infeasible);
     }
-    let law = reconstruct(d, &events, &lp.dual, &suffix)?;
+
+    // Extract exact single-scope `(world, fills, mass)` marginals from `lp.dual`.
+    let mut single_scope_items: Vec<Vec<ScopePointItem>> = Vec::with_capacity(n_scopes);
+    for (s, worlds) in world_rows.iter().enumerate() {
+        check_deadline()?;
+        let mut items = Vec::new();
+        let n = d.scopes[s].legs.len();
+        for (world, &event) in worlds.iter().enumerate() {
+            let mass = lp.dual[event].neg();
+            if mass.is_zero() {
+                continue;
+            }
+            let splits: Vec<_> = lp.dual[event + 1..event + 1 + n]
+                .iter()
+                .zip(&suffix[s])
+                .map(|(price, right)| if *right { mass.add(price) } else { price.neg() })
+                .collect();
+            let mut start = Q::zero();
+            while q_lt(&start, &mass) {
+                let mut end = mass.clone();
+                let mut bits = Vec::with_capacity(n);
+                for (split, right) in splits.iter().zip(&suffix[s]) {
+                    let before = q_lt(&start, split);
+                    if before {
+                        end = end.min(split);
+                    }
+                    bits.push(before ^ *right);
+                }
+                items.push((world, bits, end.sub(&start)));
+                start = end;
+            }
+        }
+        single_scope_items.push(items);
+    }
+
+    let mut parts: Vec<Marginal> = Vec::new();
+    for (g, comp) in comp_scopes.iter().enumerate() {
+        check_deadline()?;
+        if !comp_exact[g] {
+            for &s in comp {
+                let items = std::mem::take(&mut single_scope_items[s]);
+                let mut points = Vec::with_capacity(items.len());
+                let mut masses = Vec::with_capacity(items.len());
+                for (w, fills, m) in items {
+                    points.push(FactoredPoint {
+                        worlds: vec![w],
+                        fills: vec![fills],
+                    });
+                    masses.push(m);
+                }
+                parts.push(Marginal {
+                    scopes: vec![s],
+                    support: Support { points, masses },
+                    cursor: 0,
+                    end: Q::zero(),
+                });
+            }
+            continue;
+        }
+        // Group each scope's items by atom equivalence class and normalize cumulative endpoints
+        // inside each class on `[0, 1]` so coupling within each active joint class tuple preserves
+        // both exact joint atom expectations and every exact single-scope `(world, fills)` marginal.
+        let mut by_class: Vec<Vec<Vec<ScopePointItem>>> = Vec::with_capacity(comp.len());
+        let mut class_ends: Vec<Vec<Vec<Q>>> = Vec::with_capacity(comp.len());
+        for &s in comp {
+            let k_count = scope_class_count[s];
+            let mut grouped: Vec<Vec<ScopePointItem>> = vec![Vec::new(); k_count];
+            let mut totals: Vec<Q> = vec![Q::zero(); k_count];
+            for (w, fills, m) in std::mem::take(&mut single_scope_items[s]) {
+                let cid = scope_classes[s][w];
+                totals[cid] = totals[cid].add(&m);
+                grouped[cid].push((w, fills, m));
+            }
+            let mut ends_for_s: Vec<Vec<Q>> = Vec::with_capacity(k_count);
+            for cid in 0..k_count {
+                let items = &grouped[cid];
+                let tot = &totals[cid];
+                if items.is_empty() {
+                    ends_for_s.push(Vec::new());
+                } else if items.len() == 1 {
+                    ends_for_s.push(vec![Q::one()]);
+                } else {
+                    let mut ends = Vec::with_capacity(items.len());
+                    let mut acc = Q::zero();
+                    for (idx, (_, _, m)) in items.iter().enumerate() {
+                        acc = acc.add(m);
+                        if idx + 1 == items.len() {
+                            ends.push(Q::one());
+                        } else {
+                            ends.push(q_div(&acc, tot)?);
+                        }
+                    }
+                    ends_for_s.push(ends);
+                }
+            }
+            by_class.push(grouped);
+            class_ends.push(ends_for_s);
+        }
+
+        let mut points = Vec::new();
+        let mut masses = Vec::new();
+        for (tuple, row) in &exact_joint_rows[g] {
+            let m = lp.dual[*row].neg();
+            if !m.is_positive() {
+                continue;
+            }
+            if comp
+                .iter()
+                .enumerate()
+                .any(|(pos, _)| by_class[pos][tuple[pos]].is_empty())
+            {
+                return Err(invalid("inconsistent exact atom class marginal"));
+            }
+            let mut cursors = vec![0usize; comp.len()];
+            let mut u = Q::zero();
+            while q_lt(&u, &Q::one()) {
+                let mut next_u = Q::one();
+                for pos in 0..comp.len() {
+                    let ends = &class_ends[pos][tuple[pos]];
+                    while cursors[pos] + 1 < ends.len() && !q_lt(&u, &ends[cursors[pos]]) {
+                        cursors[pos] += 1;
+                    }
+                    if q_lt(&ends[cursors[pos]], &next_u) {
+                        next_u = ends[cursors[pos]].clone();
+                    }
+                }
+                let seg = next_u.sub(&u);
+                if seg.is_positive() {
+                    let mut worlds = Vec::with_capacity(comp.len());
+                    let mut fills = Vec::with_capacity(comp.len());
+                    for pos in 0..comp.len() {
+                        let (w, f, _) = &by_class[pos][tuple[pos]][cursors[pos]];
+                        worlds.push(*w);
+                        fills.push(f.clone());
+                    }
+                    points.push(FactoredPoint { worlds, fills });
+                    masses.push(m.mul(&seg));
+                }
+                u = next_u;
+            }
+        }
+        parts.push(Marginal {
+            scopes: comp.clone(),
+            support: Support { points, masses },
+            cursor: 0,
+            end: Q::zero(),
+        });
+    }
+
+    let law = couple(seed(d), parts)?;
     if meets_rows(d, &law)? {
         Ok(Relaxed::Witness(law))
     } else {
@@ -1553,7 +1991,7 @@ fn coupled_witness(d: &FactoredDomain) -> Result<Coupling> {
     if meets_rows(d, &candidate)? {
         Ok(Coupling::Witness(candidate))
     } else {
-        Ok(Coupling::Separate(candidate))
+        Ok(Coupling::Separate)
     }
 }
 
@@ -1589,18 +2027,17 @@ fn phase_one(d: &FactoredDomain) -> Result<Option<Support>> {
                 .count()
         );
     }
-    let mut seed_support: Option<Support> = None;
     if !d.atoms.is_empty() {
         match coupled_witness(d)? {
             Coupling::Infeasible => return Ok(None),
             Coupling::Witness(witness) => return Ok(Some(witness)),
-            Coupling::Separate(support) => seed_support = Some(support),
+            Coupling::Separate => {}
         }
     }
     if let Some(suffix) = orientations(d) {
         return linear(d, &suffix, false);
     }
-    match linear_relaxed(d)? {
+    let seed_support = match linear_relaxed(d)? {
         Relaxed::Infeasible => {
             if profile {
                 eprintln!(
@@ -1625,16 +2062,16 @@ fn phase_one(d: &FactoredDomain) -> Result<Option<Support>> {
             }
             return Ok(Some(witness));
         }
-        Relaxed::Seed(support) => seed_support = Some(support),
-        Relaxed::Unknown => {}
-    }
+        Relaxed::Seed(support) => support,
+    };
     let contact = direction::contact(d);
     let zero = [Q::zero()];
-    let base_info = match seed_support {
-        Some(supp) if !supp.points.is_empty() && supp.points.len() == supp.masses.len() => {
-            Some(BaseActivity::of(d, Arc::new(supp))?)
-        }
-        Some(_) | None => None,
+    let base_info = if !seed_support.points.is_empty()
+        && seed_support.points.len() == seed_support.masses.len()
+    {
+        Some(BaseActivity::of(d, Arc::new(seed_support))?)
+    } else {
+        None
     };
     // Keep the feasible outer-relaxation distribution `μ_0` aggregated as a SINGLE column/cut
     // rather than exploding 500+ coupled points into `values` (which activated 1,000+ unrelated
@@ -1685,10 +2122,13 @@ fn phase_one(d: &FactoredDomain) -> Result<Option<Support>> {
         .collect();
     let mut f64_dict = crate::sparse_portfolio::numerical::Dictionary::default();
     let mut use_f64_sep = true;
+    let mut exact_streak = 0usize;
     // classified(measured_machine): minimum f64 shortfall to attempt fast f64 cutting-plane separation before final exact kernel verification.
     const F64_SEP_TOL: f64 = 1.0e-7;
     // classified(measured_machine): strict minimum cut progress in f64 before accepting a fast f64 separator cut.
     const F64_CUT_EPS: f64 = 1.0e-9;
+    // classified(measured_machine): allow consecutive exact rescue steps before latching strictly exact if f64 cannot separate.
+    const MAX_EXACT_STREAK: usize = 4;
 
     let mut master = GrowingMaster::default();
     let mut iter = 0usize;
@@ -1816,6 +2256,7 @@ fn phase_one(d: &FactoredDomain) -> Result<Option<Support>> {
                             && existing_min.is_finite()
                             && new_gap + F64_CUT_EPS < existing_min
                         {
+                            exact_streak = 0;
                             push_separated_point(&y_q, p, &mut values, &mut dists)?;
                             continue;
                         }
@@ -1884,8 +2325,17 @@ fn phase_one(d: &FactoredDomain) -> Result<Option<Support>> {
             }
             return Ok(None);
         }
-        // Once the exact LP is needed for a sub-tolerance or tight cut, finish exact cleanly.
-        use_f64_sep = false;
+        // Do not permanently disable fast f64 separation after one tight or degenerate cut while
+        // exact shortfall still exceeds `F64_SEP_TOL`: refresh `f64_dict` and resume f64 separation
+        // unless `shortfall <= F64_SEP_TOL` (endgame) or `MAX_EXACT_STREAK` consecutive exact steps
+        // made no f64 progress.
+        exact_streak += 1;
+        let shortfall_approx = crate::sparse_portfolio::numerical::q_to_f64(&shortfall);
+        if shortfall_approx <= F64_SEP_TOL || exact_streak >= MAX_EXACT_STREAK {
+            use_f64_sep = false;
+        } else {
+            f64_dict = crate::sparse_portfolio::numerical::Dictionary::default();
+        }
         push_separated_point(&y, p, &mut values, &mut dists)?;
     }
 }
@@ -2070,5 +2520,300 @@ mod phase_one_tests {
         };
         let result = phase_one(&domain).expect("phase_one must not error");
         assert!(result.is_none(), "infeasible coupled atom domain must return None");
+    }
+
+    #[test]
+    fn phase_one_192_scope_tight_atoms_stays_in_f64_without_157s_exact_fallback() {
+        // Live-shaped 192-scope / 103-atom domain with tight 1e-4-margin coupled atoms across
+        // >100 active rows (previously failed 2^-16 `dyadic_unit` quantization and permanently
+        // latched `use_f64_sep = false`, stalling 157.113s in exact `rows.minimize`).
+        let n_scopes = 192usize;
+        let mut bounds = Vec::new();
+        let mut scopes = Vec::with_capacity(n_scopes);
+        let mut atoms = Vec::new();
+        for s in 0..n_scopes {
+            let p_lo = frac(3000 + i64::try_from((s * 17) % 1000).unwrap(), 10000);
+            let p_hi = frac(7000 - i64::try_from((s * 13) % 1000).unwrap(), 10000);
+            let r_lo = bounds.len();
+            bounds.push(p_lo);
+            let r_hi = bounds.len();
+            bounds.push(p_hi.neg());
+            let mut terms = vec![
+                FactoredTerm {
+                    row: r_lo,
+                    world: 1,
+                    legs: Vec::new(),
+                    coefficient: Q::one(),
+                },
+                FactoredTerm {
+                    row: r_hi,
+                    world: 1,
+                    legs: Vec::new(),
+                    coefficient: Q::one().neg(),
+                },
+            ];
+            terms.sort_by_key(|t| (t.world, t.row));
+            scopes.push(FactoredScope {
+                worlds: 2,
+                base: vec![Q::zero(), Q::zero()],
+                continuation: vec![Q::zero(), Q::zero()],
+                legs: Vec::new(),
+                terms,
+            });
+        }
+        // 96 disjoint pairs + 7 tight overlapping pair constraints = 103 atoms (matching live PMUS).
+        for k in 0..96usize {
+            let a = 2 * k;
+            let b = 2 * k + 1;
+            let row = bounds.len();
+            // Force tight anti-correlation P(w_a=1, w_b=1) <= 1/10000 on the first 48 pairs
+            // (still feasible since p_lo <= 0.40 on both -> 0.40 + 0.40 - 1 < 0!).
+            let upper = if k < 48 {
+                frac(1, 10000)
+            } else {
+                frac(3500, 10000)
+            };
+            bounds.push(upper.neg());
+            atoms.push(JointAtom {
+                row,
+                coefficient: Q::one().neg(),
+                tests: vec![
+                    WorldTest { scope: a, worlds: vec![1] },
+                    WorldTest { scope: b, worlds: vec![1] },
+                ],
+            });
+        }
+        for k in 0..7usize {
+            let a = 4 * k;
+            let b = 4 * k + 2;
+            let row = bounds.len();
+            bounds.push(frac(2500, 10000).neg());
+            atoms.push(JointAtom {
+                row,
+                coefficient: Q::one().neg(),
+                tests: vec![
+                    WorldTest { scope: a, worlds: vec![1] },
+                    WorldTest { scope: b, worlds: vec![1] },
+                ],
+            });
+        }
+        let domain = FactoredDomain {
+            free_wealth: Q::one(),
+            columns: 1,
+            scopes,
+            bounds,
+            atoms,
+        };
+        let started = std::time::Instant::now();
+        let support = phase_one(&domain)
+            .expect("phase_one must not error")
+            .expect("192-scope domain is feasible");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "192-scope tight-atom phase_one took {elapsed:?} (expected < 3s)"
+        );
+        assert!(
+            support.points.len() <= 800,
+            "192-scope Support must stay compact (<= 800 points), got {}",
+            support.points.len()
+        );
+        assert!(
+            meets_rows(&domain, &support).expect("meets_rows succeeds"),
+            "192-scope Support must pass exact kernel check_factored_upper"
+        );
+    }
+
+    #[test]
+    fn phase_one_multiworld_quotient_with_fill_legs_solves_in_one_lp() {
+        // Two 20-world scopes with 2 fill legs each coupled by tight anti-correlation on 2 world
+        // subsets (raw 20*20=400 > 64, quotient 2*2=4 <= 64). Must solve exactly via quotient block
+        // LP with zero cutting planes and preserve both joint atom and per-scope fill marginals.
+        let mut bounds = Vec::new();
+        let mut scopes = Vec::new();
+        for s in 0..2usize {
+            let worlds = 20usize;
+            let mut terms = Vec::new();
+            // P(w in 0..5) >= 0.45, P(w in 5..10) >= 0.25, P(w in 10..20) >= 0.20
+            let r_a = bounds.len();
+            bounds.push(frac(45, 100));
+            for w in 0..5 {
+                terms.push(FactoredTerm {
+                    row: r_a,
+                    world: w,
+                    legs: Vec::new(),
+                    coefficient: Q::one(),
+                });
+            }
+            let r_b = bounds.len();
+            bounds.push(frac(25, 100));
+            for w in 5..10 {
+                terms.push(FactoredTerm {
+                    row: r_b,
+                    world: w,
+                    legs: Vec::new(),
+                    coefficient: Q::one(),
+                });
+            }
+            let r_c = bounds.len();
+            bounds.push(frac(20, 100));
+            for w in 10..20 {
+                terms.push(FactoredTerm {
+                    row: r_c,
+                    world: w,
+                    legs: Vec::new(),
+                    coefficient: Q::one(),
+                });
+            }
+            // Fill-law bounds on 2 legs across all 20 worlds: P(fill_0) >= 0.35, P(fill_1) <= 0.60
+            let rf0 = bounds.len();
+            bounds.push(frac(35, 100));
+            let rf1 = bounds.len();
+            bounds.push(frac(60, 100).neg());
+            for w in 0..worlds {
+                terms.push(FactoredTerm {
+                    row: rf0,
+                    world: w,
+                    legs: vec![0],
+                    coefficient: Q::one(),
+                });
+                terms.push(FactoredTerm {
+                    row: rf1,
+                    world: w,
+                    legs: vec![1],
+                    coefficient: Q::one().neg(),
+                });
+            }
+            terms.sort_by_key(|t| (t.world, t.row));
+            scopes.push(FactoredScope {
+                worlds,
+                base: vec![Q::zero(); worlds],
+                continuation: vec![Q::zero(); worlds],
+                legs: vec![
+                    FactoredLeg {
+                        column: s * 2,
+                        cash: vec![Q::zero(); worlds],
+                    },
+                    FactoredLeg {
+                        column: s * 2 + 1,
+                        cash: vec![Q::zero(); worlds],
+                    },
+                ],
+                terms,
+            });
+        }
+        // Tight anti-correlation: P(w0 in 0..5 AND w1 in 0..5) <= 0.01 (feasible since 0.45+0.45<=1).
+        let r_atom = bounds.len();
+        bounds.push(frac(1, 100).neg());
+        let domain = FactoredDomain {
+            free_wealth: Q::one(),
+            columns: 4,
+            scopes,
+            bounds,
+            atoms: vec![JointAtom {
+                row: r_atom,
+                coefficient: Q::one().neg(),
+                tests: vec![
+                    WorldTest {
+                        scope: 0,
+                        worlds: vec![0, 1, 2, 3, 4],
+                    },
+                    WorldTest {
+                        scope: 1,
+                        worlds: vec![0, 1, 2, 3, 4],
+                    },
+                ],
+            }],
+        };
+        let started = std::time::Instant::now();
+        let support = phase_one(&domain)
+            .expect("phase_one succeeds")
+            .expect("quotient multi-world domain is feasible");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "quotient multi-world phase_one took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            meets_rows(&domain, &support).expect("meets_rows succeeds"),
+            "quotient Support must pass exact kernel check_factored_upper"
+        );
+    }
+
+    #[test]
+    fn phase_one_connected_atom_chain_stays_fast_in_warm_f64_separation() {
+        // 12-scope single connected atom chain (2^12 = 4096 > 64 exact cap), exercising the warm
+        // cutting-plane `solve_f64_separator` loop without periodic Harris-perturbation resets.
+        let n_scopes = 12usize;
+        let mut bounds = Vec::new();
+        let mut scopes = Vec::with_capacity(n_scopes);
+        for s in 0..n_scopes {
+            let p_lo = frac(35 + i64::try_from(s % 7).unwrap(), 100);
+            let p_hi = frac(65 - i64::try_from(s % 5).unwrap(), 100);
+            let r_lo = bounds.len();
+            bounds.push(p_lo);
+            let r_hi = bounds.len();
+            bounds.push(p_hi.neg());
+            scopes.push(FactoredScope {
+                worlds: 2,
+                base: vec![Q::zero(), Q::zero()],
+                continuation: vec![Q::zero(), Q::zero()],
+                legs: Vec::new(),
+                terms: vec![
+                    FactoredTerm {
+                        row: r_lo,
+                        world: 1,
+                        legs: Vec::new(),
+                        coefficient: Q::one(),
+                    },
+                    FactoredTerm {
+                        row: r_hi,
+                        world: 1,
+                        legs: Vec::new(),
+                        coefficient: Q::one().neg(),
+                    },
+                ],
+            });
+        }
+        let mut atoms = Vec::new();
+        for s in 0..(n_scopes - 1) {
+            let row = bounds.len();
+            // P(w_s=1, w_{s+1}=1) <= 0.05 (feasible via alternating anti-correlated pairs!)
+            bounds.push(frac(5, 100).neg());
+            atoms.push(JointAtom {
+                row,
+                coefficient: Q::one().neg(),
+                tests: vec![
+                    WorldTest {
+                        scope: s,
+                        worlds: vec![1],
+                    },
+                    WorldTest {
+                        scope: s + 1,
+                        worlds: vec![1],
+                    },
+                ],
+            });
+        }
+        let domain = FactoredDomain {
+            free_wealth: Q::one(),
+            columns: 1,
+            scopes,
+            bounds,
+            atoms,
+        };
+        let started = std::time::Instant::now();
+        let support = phase_one(&domain)
+            .expect("phase_one succeeds")
+            .expect("12-scope alternating chain is feasible");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "12-scope connected atom chain took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            meets_rows(&domain, &support).expect("meets_rows succeeds"),
+            "12-scope chain Support must pass exact kernel check_factored_upper"
+        );
     }
 }
