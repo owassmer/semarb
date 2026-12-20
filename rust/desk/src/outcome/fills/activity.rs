@@ -140,8 +140,6 @@ const HARD_MAX_TRIGGER_INTERVALS: usize = 4096;
 const MAX_ARCHIVED_EPOCHS: usize = 64;
 // classified(measured_machine): bound retained pre-gap observation windows per book
 const MAX_BANKED_WINDOWS: usize = 64;
-// classified(measured_machine): cap per-book dirty tracking ring before triggering one bulk evidence sync
-const MAX_DIRTY_BOOKS: usize = 32_768;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct TriggerInterval {
@@ -1043,7 +1041,7 @@ impl Activity {
         let next_receipt = made.receipt;
         let mark_window = |window: &mut Window,
                            change_seq: &mut u64,
-                           bulk_gen: &mut u32,
+                           bulk_gen: u32,
                            dirty_log: &mut Vec<(u64, (String, Key))>| {
             *change_seq = change_seq.wrapping_add(1);
             let mark = bulk_gen.wrapping_add(1);
@@ -1054,14 +1052,9 @@ impl Activity {
                     return;
                 }
             }
-            if dirty_log.len() < MAX_DIRTY_BOOKS {
-                dirty_log.push((*change_seq, (origin.to_owned(), view::scoped_key(listing.id()))));
-                window.dirty_bulk = mark;
-                window.dirty_slot = u32::try_from(dirty_log.len()).expect("dirty slot fits u32");
-            } else {
-                *bulk_gen = bulk_gen.wrapping_add(1);
-                dirty_log.clear();
-            }
+            dirty_log.push((*change_seq, (origin.to_owned(), view::scoped_key(listing.id()))));
+            window.dirty_bulk = mark;
+            window.dirty_slot = u32::try_from(dirty_log.len()).expect("dirty slot fits u32");
         };
         let prior = if let Some(old) = entries.get_mut(code) {
             let prior = old.stream;
@@ -1127,11 +1120,11 @@ impl Activity {
                     }
                 }
             }
-            mark_window(old, change_seq, bulk_gen, dirty_log);
+            mark_window(old, change_seq, *bulk_gen, dirty_log);
             Some(prior)
         } else {
             let mut window = fresh();
-            mark_window(&mut window, change_seq, bulk_gen, dirty_log);
+            mark_window(&mut window, change_seq, *bulk_gen, dirty_log);
             entries.insert(code.to_owned(), window);
             None
         };
@@ -1341,11 +1334,7 @@ impl Activity {
 
     fn mark_retired_dirty(&mut self, name: (String, Key)) {
         self.change_seq = self.change_seq.wrapping_add(1);
-        if self.dirty_log.len() < MAX_DIRTY_BOOKS {
-            self.dirty_log.push((self.change_seq, name));
-        } else {
-            self.bump_bulk();
-        }
+        self.dirty_log.push((self.change_seq, name));
     }
 
     pub(super) fn tracking(&self) -> (u32, u64) {

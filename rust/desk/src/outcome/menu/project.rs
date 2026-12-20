@@ -569,7 +569,7 @@ pub struct Projector {
     /// A `.changes` ring reread occurred since the last step while `View` stayed continuous:
     /// diff cells and ticks against retained state without discarding cached resolutions.
     reread: bool,
-    readers: BTreeMap<Key, BTreeSet<Name>>,
+    readers: std::collections::HashMap<Key, BTreeSet<Name>>,
     claims: Arc<BTreeMap<Name, Arc<ClaimTerms>>>,
     drivers: Arc<Drivers>,
     changed_drivers: BTreeSet<Name>,
@@ -1427,6 +1427,7 @@ impl Projector {
         bankroll: &BankrollState,
         issued: &UtcInstant,
     ) -> Result<(BTreeSet<Name>, HoldersByOrigin), String> {
+        let t_inv_start = std::time::Instant::now();
         let ledger = view.current_utc().ok_or("market without a custody clock")?;
         let mut terms = BTreeMap::<String, Vec<ApplicableTerm>>::new();
         for term in view.all_structural_venue_terms() {
@@ -1437,11 +1438,13 @@ impl Projector {
                 at_ledger: view::terms::is_term_active_at(term, &ledger),
             });
         }
+        let t_terms = t_inv_start.elapsed().as_secs_f64();
         let accounts: BTreeSet<_> = bankroll.pools.iter().map(|p| (p.origin.clone(), p.account.clone())).collect();
         let recourse: BTreeSet<_> = view.accounts().values()
             .flat_map(|l| l.recourse.iter().map(|key| (l.origin.clone(), l.account.clone(), key.clone())))
             .collect();
         let (account_terms, holders_by_origin) = resolution_account_terms(view, &terms, &accounts);
+        let t_acct = t_inv_start.elapsed().as_secs_f64();
         let mut origins = BTreeSet::new();
         let mut acct_diff_origins = Vec::new();
         let mut recourse_diff_origins = Vec::new();
@@ -1462,8 +1465,15 @@ impl Projector {
         let mut readers_hits = 0usize;
         let mut top_readers: Vec<(usize, String)> = Vec::new();
         let mut reset_full = false;
+        let mut t_changes = t_acct;
+        let mut t_readers = t_acct;
+        let mut changed_listings_len = 0usize;
+        let mut changed_agreements_len = 0usize;
         match self.cut.and_then(|first| view.menu_changes_since(first).map(|changes| (first, changes))) {
             Some((_first, changes)) => {
+                t_changes = t_inv_start.elapsed().as_secs_f64();
+                changed_listings_len = changes.listings.len();
+                changed_agreements_len = changes.agreements.len();
                 self.listings.extend(changes.listings.iter().cloned());
                 // A changed listing or lifecycle re-reads the book at every funded origin,
                 // an excluded one included: a declaration can admit it.
@@ -1491,6 +1501,7 @@ impl Projector {
                         invalid.extend(names.iter().cloned());
                     }
                 }
+                t_readers = t_inv_start.elapsed().as_secs_f64();
                 for origin in self.account_terms.keys().chain(account_terms.keys()) {
                     if self.account_terms.get(origin) != account_terms.get(origin)
                         && origins.insert(origin.clone())
@@ -1552,11 +1563,17 @@ impl Projector {
             top_readers.sort_by_key(|a| std::cmp::Reverse(a.0));
             top_readers.truncate(5);
             eprintln!(
-                "projector_invalidate cut={} reset={} invalid={} readers={} top_readers={:?} acct_diff={:?} recourse_diff={:?} acct_terms_diff={:?} venue_terms_diff={:?} source_diff={:?}",
+                "projector_invalidate cut={} reset={} invalid={} readers={} listings={} agreements={} terms_s={:.3} acct_s={:.3} changes_s={:.3} readers_s={:.3} top_readers={:?} acct_diff={:?} recourse_diff={:?} acct_terms_diff={:?} venue_terms_diff={:?} source_diff={:?}",
                 view.cut_u64(),
                 reset_full,
                 invalid.len(),
                 readers_hits,
+                changed_listings_len,
+                changed_agreements_len,
+                t_terms,
+                t_acct - t_terms,
+                t_changes - t_acct,
+                t_readers - t_changes,
                 top_readers,
                 acct_diff_origins,
                 recourse_diff_origins,

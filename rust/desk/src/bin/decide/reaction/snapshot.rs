@@ -139,14 +139,20 @@ impl Snapshot {
         clocks: &view::market::MarketClocks,
         changed: &BTreeSet<usize>,
     ) -> Result<(), String> {
+        let profile = std::env::var_os("SEMARB_DESK_PROFILE").is_some();
+        let t0 = profile.then(std::time::Instant::now);
         self.advance(market, source, clocks, changed)?;
+        let t_adv = t0.map(|s| s.elapsed().as_secs_f64());
         self.menu = None;
         self.chain = None;
-        if std::mem::take(&mut self.reset) {
+        let was_reset = std::mem::take(&mut self.reset);
+        if was_reset {
             self.book_prices.clear();
             self.book_index = std::array::from_fn(|_| Arc::default());
             self.series_prices = Arc::default();
         }
+        let books_drained = self.books.len();
+        let mut new_indexed = 0usize;
         for (slot, value) in self.books.drain() {
             let chunk_idx = slot / BOOK_PRICE_CHUNK;
             let offset = slot % BOOK_PRICE_CHUNK;
@@ -164,6 +170,7 @@ impl Snapshot {
                         Arc::make_mut(&mut self.book_index[shard])
                             .insert((cell.origin.clone(), key), slot);
                         self.book_indexed[slot] = true;
+                        new_indexed += 1;
                     }
                     if chunk_idx >= self.book_prices.len() {
                         self.book_prices
@@ -192,6 +199,21 @@ impl Snapshot {
                     }
                 }
             }
+        }
+        if let (Some(t0), Some(adv_s)) = (t0, t_adv) {
+            let total_s = t0.elapsed().as_secs_f64();
+            eprintln!(
+                "snapshot_stage {}",
+                serde_json::json!({
+                    "clocks_rev": clocks.revision,
+                    "was_reset": was_reset,
+                    "books_drained": books_drained,
+                    "new_indexed": new_indexed,
+                    "advance_s": adv_s,
+                    "drain_s": total_s - adv_s,
+                    "total_s": total_s,
+                })
+            );
         }
         Ok(())
     }

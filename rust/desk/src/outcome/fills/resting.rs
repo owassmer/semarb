@@ -6,9 +6,6 @@ use exact::num::{Cmp, Q};
 use std::collections::{BTreeMap, HashMap};
 use view::Key;
 
-// classified(measured_machine): cap per-listing print dirty log before one bulk evidence sync
-const MAX_DIRTY_PRINTS: usize = 32_768;
-
 #[derive(Clone, Default)]
 struct Volume {
     count: u64,
@@ -93,14 +90,10 @@ impl Flow {
         self.change_seq = self.change_seq.wrapping_add(1);
         if let Some(&pos) = self.dirty_pos.get(&name) {
             self.dirty_log[pos].0 = self.change_seq;
-        } else if self.dirty_log.len() < MAX_DIRTY_PRINTS {
+        } else {
             let pos = self.dirty_log.len();
             self.dirty_log.push((self.change_seq, name.clone()));
             self.dirty_pos.insert(name, pos);
-        } else {
-            self.bulk_gen = self.bulk_gen.wrapping_add(1);
-            self.dirty_log.clear();
-            self.dirty_pos.clear();
         }
         let volume = self
             .prices
