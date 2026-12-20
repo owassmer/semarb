@@ -36,6 +36,9 @@ pub struct Resolution {
     pub(super) readers: Vec<Key>,
     /// The venue's price grid on the listing for no particular account: what reward anchors read.
     pub(super) grid: Option<crate::outcome::reward::VenueGrid>,
+    /// Cached payout asset key derived once from `compile` + `listing` so `Projector::reaches`
+    /// never re-walks listing params on every book tick.
+    payout_asset: Option<Key>,
 }
 
 /// Whether the listing stands open for trading, as the view states it at the cut.
@@ -531,6 +534,8 @@ fn resolution_account_terms(
 
 // classified(measured_machine): parallel resolve threshold above scoped thread-spawn overhead on 2 decide cores
 const PARALLEL_RESOLVE_MIN: usize = 512;
+// classified(measured_machine): parallel reach computation threshold above scoped thread-spawn overhead on decide cores
+const PARALLEL_REACH_MIN: usize = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SlotKind {
@@ -619,6 +624,7 @@ impl Projector {
         at: Stamp,
     ) -> Result<PricingSnapshot, String> {
         let started = std::time::Instant::now();
+        let profile = std::env::var_os("SEMARB_DESK_PROFILE").is_some();
         let utc = view::terms::utc_from_wall_ns(at.wall_ns);
         let reread = std::mem::take(&mut self.reread);
         self.moved_series.push(clocks.changed_series_shared());
@@ -633,6 +639,7 @@ impl Projector {
         let slots = std::mem::take(&mut self.slots);
         // Books whose terms must be resolved again, and books whose cell alone changed.
         let (resolve, holders_by_origin) = self.invalidate(view, &bankroll, &utc)?;
+        let t_inv = profile.then(|| started.elapsed().as_secs_f64());
         // A held or worked listing stays priceable whatever its book shows.
         let exposed: BTreeSet<Name> = bankroll.holdings.iter()
             .map(|h| (h.origin.clone(), h.holding.listing.clone()))
@@ -700,6 +707,7 @@ impl Projector {
             invalid.insert(name.clone());
         }
         invalid.extend(exposed.iter().cloned());
+        let t_slots = profile.then(|| started.elapsed().as_secs_f64());
         // Identify the subset of `invalid` that genuinely needs `Self::resolve`; parallelize when
         // large (e.g. cold start across ~160k books) while keeping deterministic merge order.
         let need_resolve: Vec<(Name, usize)> = {
@@ -777,6 +785,7 @@ impl Projector {
                 pre_resolved.insert(name, res);
             }
         }
+        let t_resolve = profile.then(|| started.elapsed().as_secs_f64());
         let Self { books, index, changed, changed_drivers, excluded, excluded_counts, readers, by_origin, drivers, term_cache, slot_track, .. } = self;
         let books = Arc::make_mut(books);
         let index = Arc::make_mut(index);
@@ -836,16 +845,17 @@ impl Projector {
                 changed_drivers.insert(name.clone());
             }
             // Fast-skip projected books whose cell, standing, and resolution are 100% unchanged
-            // (crucial both after a `.changes` reread and on restated market snapshots).
+            // (crucial both after a `.changes` reread and on restated market snapshots), and reuse
+            // the computed `Standing` when the cell did move so `Standing::of` is never run twice.
+            let mut computed_standing = None;
             if !must_resolve {
                 if let (Some(old), Some(slot), Some(cell)) = (books.get(&name), current_slot, current_cell) {
-                    if old.slot == slot
-                        && *old.cell == *cell
-                        && old.standing == Standing::of(view, &name.0, &cell.listing)
-                    {
+                    let standing = Standing::of(view, &name.0, &cell.listing);
+                    if old.slot == slot && *old.cell == *cell && old.standing == standing {
                         slot_track[slot] = Some((name, SlotKind::Active));
                         continue;
                     }
+                    computed_standing = Some(standing);
                 } else if !held && !books.contains_key(&name) {
                     let empty = match current_cell {
                         None => true,
@@ -875,9 +885,11 @@ impl Projector {
                 view,
                 &mut resolver,
                 &name,
-                &exposed,
-                &acting,
-                &resolve,
+                current_slot,
+                computed_standing,
+                held,
+                is_acting,
+                must_resolve,
                 books,
                 &bankroll,
                 &utc,
@@ -887,29 +899,38 @@ impl Projector {
             );
             match entry {
                 Ok(projected) => {
-                    let unchanged = books.get(&name).is_some_and(|old| {
+                    let prev = books.get(&name);
+                    let was_active = prev.is_some();
+                    let same_resolution = prev.is_some_and(|old| {
+                        match (&old.resolution, &projected.resolution) {
+                            (Ok(a), Ok(b)) => Arc::ptr_eq(a, b),
+                            (Err(a), Err(b)) => a == b,
+                            (Ok(_), Err(_)) | (Err(_), Ok(_)) => false,
+                        }
+                    });
+                    let unchanged = prev.is_some_and(|old| {
                         old.slot == projected.slot
                             && *old.cell == *projected.cell
                             && old.standing == projected.standing
-                            && match (&old.resolution, &projected.resolution) {
-                                (Ok(a), Ok(b)) => Arc::ptr_eq(a, b),
-                                (Err(a), Err(b)) => a == b,
-                                (Ok(_), Err(_)) | (Err(_), Ok(_)) => false,
-                            }
+                            && same_resolution
                     });
                     if unchanged {
                         slot_track[projected.slot] = Some((name, SlotKind::Active));
                         continue;
                     }
-                    if let Ok(r) = &projected.resolution {
-                        for key in &r.readers {
-                            readers.entry(key.clone()).or_default().insert(name.clone());
+                    if !same_resolution {
+                        if let Ok(r) = &projected.resolution {
+                            for key in &r.readers {
+                                readers.entry(key.clone()).or_default().insert(name.clone());
+                            }
                         }
                     }
-                    exclude(excluded, excluded_counts, &name, None);
-                    by_origin.entry(name.0.clone()).or_default().insert(name.clone());
+                    if !was_active {
+                        exclude(excluded, excluded_counts, &name, None);
+                        by_origin.entry(name.0.clone()).or_default().insert(name.clone());
+                    }
                     let new_slot = projected.slot;
-                    index.update(new_slot, &projected.cell);
+                    index.update_named(new_slot, &name, &projected.cell);
                     changed.insert(name.clone(), new_slot);
                     dirty_slots.insert(new_slot);
                     slot_track[new_slot] = Some((name.clone(), SlotKind::Active));
@@ -945,14 +966,19 @@ impl Projector {
                 }
             }
         }
+        let t_books = profile.then(|| started.elapsed().as_secs_f64());
         let moved_origins = self.moved_pool_origins(&bankroll);
         let claims = self.claims(view, &mut resolver, &exposed, &resolve, &bankroll, &utc, &holders_by_origin);
         let solicitations = self.solicitations(view, &mut resolver, &acting, &resolve, &bankroll, &utc, &holders_by_origin);
-        let inventory = self.inventory(view, &dirty_slots, &exposed, &moved_origins, &bankroll, &utc)?;
+        let t_claims = profile.then(|| started.elapsed().as_secs_f64());
+        let (inventory, reaches_s, depth_s, reserved_s) =
+            self.inventory(view, &dirty_slots, &exposed, &moved_origins, &bankroll, &utc)?;
         self.cut = Some(view.cut_u64());
-        if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+        if let (Some(inv), Some(sl), Some(res), Some(bk), Some(cl)) =
+            (t_inv, t_slots, t_resolve, t_books, t_claims)
+        {
             eprintln!(
-                "projector_advance cut={} reread={} invalid={} resolve={} resolved={} changed={} slots={} fast_skipped={} dirty_slots={} secs={:.3}",
+                "projector_advance cut={} reread={} invalid={} resolve={} resolved={} changed={} slots={} fast_skipped={} dirty_slots={} secs={:.3} inv={:.3} slots_s={:.3} res_s={:.3} books_s={:.3} claims_s={:.3} reaches_s={:.3} depth_s={:.3} reserved_s={:.3}",
                 view.cut_u64(),
                 reread,
                 invalid_count,
@@ -963,6 +989,14 @@ impl Projector {
                 fast_skipped,
                 dirty_slots.len(),
                 started.elapsed().as_secs_f64(),
+                inv,
+                sl - inv,
+                res - sl,
+                bk - res,
+                cl - bk,
+                reaches_s,
+                depth_s,
+                reserved_s,
             );
         }
         if self.projector_id == 0 {
@@ -1185,7 +1219,8 @@ impl Projector {
         moved_origins: &BTreeSet<String>,
         bankroll: &BankrollState,
         utc: &UtcInstant,
-    ) -> Result<ProjectedInventory, String> {
+    ) -> Result<(ProjectedInventory, f64, f64, f64), String> {
+        let t0 = std::time::Instant::now();
         let names: Vec<Name> = if moved_origins.is_empty() && *exposed == self.prev_exposed {
             self.changed.keys().cloned().collect()
         } else {
@@ -1210,12 +1245,46 @@ impl Projector {
             set.into_iter().collect()
         };
         self.prev_exposed = exposed.clone();
-        let mut changes = Vec::new();
-        for name in names {
-            let reaches = match self.books.get(&name) {
-                Some(p) => Self::reaches(p, bankroll, exposed.contains(&name), utc),
-                None => Vec::new(),
+        let computed: Vec<Vec<Option<view::liquidity::OrderReach>>> =
+            if names.len() >= PARALLEL_REACH_MIN {
+                let threads = match std::thread::available_parallelism() {
+                    Ok(count) => count.get(),
+                    Err(_) => 1,
+                };
+                let chunk = names.len().div_ceil(threads).max(PARALLEL_REACH_MIN);
+                let books_ref = &self.books;
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for slice in names.chunks(chunk) {
+                        handles.push(scope.spawn(move || {
+                            slice
+                                .iter()
+                                .map(|name| match books_ref.get(name) {
+                                    Some(p) => {
+                                        Self::reaches(p, bankroll, exposed.contains(name), utc)
+                                    }
+                                    None => Vec::new(),
+                                })
+                                .collect::<Vec<_>>()
+                        }));
+                    }
+                    let mut out = Vec::with_capacity(names.len());
+                    for handle in handles {
+                        out.extend(handle.join().expect("projector reaches worker"));
+                    }
+                    out
+                })
+            } else {
+                names
+                    .iter()
+                    .map(|name| match self.books.get(name) {
+                        Some(p) => Self::reaches(p, bankroll, exposed.contains(name), utc),
+                        None => Vec::new(),
+                    })
+                    .collect()
             };
+        let mut changes = Vec::new();
+        for (name, reaches) in names.into_iter().zip(computed) {
             if reaches.is_empty() {
                 if let Some((agreement, _)) = self.roster.remove(&name) {
                     changes.push((name.0, agreement, Vec::new()));
@@ -1229,10 +1298,18 @@ impl Projector {
                 changes.push((name.0, agreement, reaches));
             }
         }
+        let t_reaches = t0.elapsed().as_secs_f64();
         let inventory = self.depth.snapshot(&view.view, &view.market, utc, slots, changes);
+        let t_depth = t0.elapsed().as_secs_f64();
         let reserved = Arc::new(inventory.reserved_uses(&view.view).map_err(|e| format!("{e:?}"))?);
+        let t_reserved = t0.elapsed().as_secs_f64();
         let routes_changed = self.depth.changed_books().iter().cloned().collect();
-        Ok(ProjectedInventory { inventory, reserved, routes_changed })
+        Ok((
+            ProjectedInventory { inventory, reserved, routes_changed },
+            t_reaches,
+            t_depth - t_reaches,
+            t_reserved - t_depth,
+        ))
     }
 
     /// Each immediately executable course's reach on `projected`, as the directory's live books
@@ -1248,14 +1325,7 @@ impl Projector {
             (None, Some(top)) => (&top.bids, &top.asks),
             (None, None) => return Vec::new(),
         };
-        let payout = match &resolution.compile {
-            Some(Ok(input)) => match input.payout_asset(&resolution.listing) {
-                Ok(asset) => Some(scoped_key(asset.id())),
-                // A listing with no stated payout asset reaches no inventory term.
-                Err(_) => None,
-            },
-            Some(Err(_)) | None => None,
-        };
+        let payout = &resolution.payout_asset;
         let origin = projected.cell.origin.as_str();
         let mut out = Vec::new();
         for (account, course) in courses {
@@ -1294,9 +1364,11 @@ impl Projector {
         view: &view::Folded,
         resolver: &mut view::ListingResolver<'_>,
         name: &Name,
-        exposed: &BTreeSet<Name>,
-        acting: &BTreeSet<&str>,
-        resolve: &BTreeSet<Name>,
+        slot: Option<usize>,
+        computed_standing: Option<Standing>,
+        held: bool,
+        is_acting: bool,
+        must_resolve: bool,
         books: &BTreeMap<Name, Arc<Projected>>,
         bankroll: &BankrollState,
         utc: &UtcInstant,
@@ -1304,23 +1376,21 @@ impl Projector {
         holders: &[String],
         pre_resolved: Option<Result<Arc<Resolution>, String>>,
     ) -> Result<Projected, Option<String>> {
-        let agreement = exact::name::Agreement::of(exact::name::Scoped::of(&name.1 .0, &name.1 .1));
-        let slot = view.market.slot(&name.0, &agreement).ok_or(None)?;
+        let slot = slot.ok_or(None)?;
         let cell = &view.market.cells()[slot];
         let (bids, asks) = match (&cell.book, &cell.top) {
             (Some(book), _) => (&book.bids, &book.asks),
             (None, Some(top)) => (&top.bids, &top.asks),
             (None, None) => return Err(None),
         };
-        let held = exposed.contains(name);
-        if !held && !acting.contains(name.0.as_str()) {
+        if !held && !is_acting {
             return Err(Some(format!("book: no funded pool at its origin ({})", name.0)));
         }
         if !held && bids.is_empty() && asks.is_empty() {
             return Err(Some("book: no displayed level".to_owned()));
         }
         let kept = match books.get(name).map(|p| &p.resolution) {
-            Some(Ok(kept)) if !resolve.contains(name) => Some(kept),
+            Some(Ok(kept)) if !must_resolve => Some(kept),
             // A failed resolution is attempted again, as is any book whose terms changed.
             Some(Ok(_) | Err(_)) | None => None,
         };
@@ -1336,11 +1406,15 @@ impl Projector {
                 return Err(Some(reason.clone()));
             }
         }
+        let standing = match computed_standing {
+            Some(standing) => standing,
+            None => Standing::of(view, &name.0, &cell.listing),
+        };
         Ok(Projected {
             slot,
             cell: Arc::new(cell.clone()),
             resolution,
-            standing: Standing::of(view, &name.0, &cell.listing),
+            standing,
         })
     }
 
@@ -1590,7 +1664,22 @@ impl Projector {
                 Err(_) => None,
             },
         };
-        Ok(Arc::new(Resolution { listing: Arc::new(listing), accounts, compile, readers, grid }))
+        let payout_asset = match &compile {
+            Some(Ok(input)) => match input.payout_asset(&listing) {
+                Ok(asset) => Some(scoped_key(asset.id())),
+                // A listing with no stated payout asset reaches no inventory term.
+                Err(_) => None,
+            },
+            Some(Err(_)) | None => None,
+        };
+        Ok(Arc::new(Resolution {
+            listing: Arc::new(listing),
+            accounts,
+            compile,
+            readers,
+            grid,
+            payout_asset,
+        }))
     }
 
     /// A settlement body the worker could not read may arrive outside the receipt stream:

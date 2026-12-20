@@ -67,41 +67,40 @@ impl BookIndex {
 
     pub(super) fn update(&mut self, slot: usize, cell: &Arc<Cell>) {
         let name = (cell.origin.clone(), scoped_key(cell.listing.id()));
+        self.update_named(slot, &name, cell);
+    }
+
+    pub(super) fn update_named(&mut self, slot: usize, name: &Name, cell: &Arc<Cell>) {
         let full_ns = cell.book.as_ref().map(|book| book.updated_at.monotonic_ns);
-        let prior = self.books.get(&name).and_then(|row| row.full_ns);
-        if prior != full_ns {
-            if let Some(old) = prior {
-                self.full.remove(&(old, slot));
-            }
-            if let Some(now) = full_ns {
-                self.full.insert((now, slot), name.1.clone());
-            }
-        }
         if cell.book.is_none() && cell.top.is_none() {
-            self.books.remove(&name);
-            self.slot_names.remove(&slot);
-            if let Some(slots) = self.by_key.get_mut(&name.1) {
-                slots.remove(&slot);
-                if slots.is_empty() {
-                    self.by_key.remove(&name.1);
-                }
-            }
+            self.remove(slot, name);
             return;
         }
-        if let Some(current) = self.books.get_mut(&name) {
+        if let Some(current) = self.books.get_mut(name) {
             // Slot identity is stable within a market. A publication changes
             // the levels and their touch, not the listing's reverse incidence.
             debug_assert_eq!(current.slot, slot);
+            if current.full_ns != full_ns {
+                if let Some(old) = current.full_ns {
+                    self.full.remove(&(old, slot));
+                }
+                if let Some(now) = full_ns {
+                    self.full.insert((now, slot), name.1.clone());
+                }
+                current.full_ns = full_ns;
+            }
             current.cell = Arc::clone(cell);
             current.levels.take();
             current.touch.take();
-            current.full_ns = full_ns;
             return;
+        }
+        if let Some(now) = full_ns {
+            self.full.insert((now, slot), name.1.clone());
         }
         self.by_key.entry(name.1.clone()).or_default().insert(slot);
         self.slot_names.insert(slot, name.clone());
         self.books.insert(
-            name,
+            name.clone(),
             IndexedBook {
                 slot,
                 cell: Arc::clone(cell),
@@ -1143,6 +1142,140 @@ mod tests {
         assert!(moved_reread.changed.contains_key(&name));
         let cold = super::super::PricingSnapshot::cold(fold.folded(), Arc::new(funds), at).unwrap();
         assert!(moved_reread.index.touch(&name) == cold.index.touch(&name));
+    }
+
+    #[test]
+    fn parallel_projector_reaches_and_steady_updates_match_cold_above_threshold() {
+        use crate::outcome::world::{BankrollState, PoolAccount};
+        use exact::schema::BookLevel;
+        let (mut fold, _) = crate::markout::tests::coinbase_book();
+        let template = fold.view().resolved_listing_by_code("coinbase", "BTC-USD").unwrap();
+        let delivery = intake::forecast::delivery(fold.view(), &template).unwrap().unwrap();
+        let asset = scoped_key(delivery.exchange.quote.id());
+        let funds = BankrollState::new(
+            asset.clone(),
+            vec![PoolAccount {
+                origin: "coinbase".into(),
+                account: "account".into(),
+                asset,
+                available_cash: Q::from_u64(1000),
+                maintenance_floor: Q::zero(),
+                numeraire_rate: Q::one(),
+            }],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let base_stamp = fold.view().last_stamp().unwrap();
+        let mut synthetic = Vec::with_capacity(520);
+        for idx in 0..520u64 {
+            let cut = fold.view().cut_u64();
+            let stamp = Stamp {
+                wall_ns: base_stamp.wall_ns + idx + 1,
+                monotonic_ns: base_stamp.monotonic_ns + idx + 1,
+            };
+            let code = format!("SYNTH-{idx:04}-USD");
+            let ag = Agreement::of(Scoped::of(
+                template.agreement.id().registry(),
+                code.as_bytes(),
+            ));
+            fold.folded_mut().apply(
+                cut,
+                stamp,
+                &Event::ListingDeclared {
+                    listing: ag.clone(),
+                    legs: template.legs.clone(),
+                    constituting_source: template.constituting_source.clone(),
+                    params: template.params.clone(),
+                },
+            );
+            let cut2 = fold.view().cut_u64();
+            fold.folded_mut().apply(
+                cut2,
+                stamp,
+                &Event::BookSnapshot {
+                    origin: "coinbase".into(),
+                    stream_id: 1,
+                    listing: ag.clone(),
+                    extent: BookExtent::Full,
+                    bids: vec![BookLevel {
+                        price: Q::from_u64(100 + idx),
+                        qty: Q::one(),
+                    }],
+                    asks: vec![BookLevel {
+                        price: Q::from_u64(101 + idx),
+                        qty: Q::one(),
+                    }],
+                    sequence: Some(idx + 1),
+                },
+            );
+            synthetic.push(ag);
+        }
+        let mut projector = super::super::Projector::default();
+        let first = step(&mut projector, &fold, &funds);
+        assert!(
+            first.books.len() >= 520,
+            "expected >= 520 active books to exercise parallel reaches (got {})",
+            first.books.len()
+        );
+        let first_sample_name = ("coinbase".to_owned(), scoped_key(synthetic[0].id()));
+        let first_res = Arc::clone(first.books[&first_sample_name].resolution.as_ref().unwrap());
+        drop(first);
+        let _ = fold.folded_mut().market.take_changed_slots();
+
+        // Steady-state tick across all 520 synthetic books simultaneously (triggers PARALLEL_REACH_MIN).
+        let tick_at = Stamp {
+            wall_ns: base_stamp.wall_ns + 1_000_000,
+            monotonic_ns: base_stamp.monotonic_ns + 1_000_000,
+        };
+        for (idx, ag) in synthetic.iter().enumerate() {
+            let cut = fold.view().cut_u64();
+            let offset = u64::try_from(idx).unwrap();
+            fold.folded_mut().apply(
+                cut,
+                tick_at,
+                &Event::BookSnapshot {
+                    origin: "coinbase".into(),
+                    stream_id: 1,
+                    listing: ag.clone(),
+                    extent: BookExtent::Full,
+                    bids: vec![BookLevel {
+                        price: Q::from_u64(200 + offset),
+                        qty: Q::from_u64(2),
+                    }],
+                    asks: vec![BookLevel {
+                        price: Q::from_u64(201 + offset),
+                        qty: Q::from_u64(2),
+                    }],
+                    sequence: Some(1_000 + offset),
+                },
+            );
+        }
+        let changed_slots = fold.folded_mut().market.take_changed_slots();
+        let clocks = Arc::new(view::market::MarketClocks::at(
+            &fold.folded().market,
+            fold.view().cut_u64(),
+        ));
+        projector.observe(&changed_slots, &clocks);
+        let updated = projector
+            .advance(fold.folded(), Arc::new(funds.clone()), clocks, tick_at)
+            .unwrap();
+        assert!(
+            updated.changed.len() >= 520,
+            "all 520 moved books must be reported changed (got {})",
+            updated.changed.len()
+        );
+        assert!(Arc::ptr_eq(
+            &first_res,
+            updated.books[&first_sample_name].resolution.as_ref().unwrap()
+        ));
+        let cold =
+            super::super::PricingSnapshot::cold(fold.folded(), Arc::new(funds), tick_at).unwrap();
+        assert_eq!(updated.books.len(), cold.books.len());
+        for ag in &synthetic {
+            let name = ("coinbase".to_owned(), scoped_key(ag.id()));
+            assert!(updated.index.touch(&name) == cold.index.touch(&name));
+        }
     }
 
     #[test]
