@@ -1468,9 +1468,8 @@ pub struct Rewards {
     // SHA state immediately before the first empirical kind. Only a change
     // in the declared programs invalidates this ordered v3 prefix.
     program_prefix: std::sync::OnceLock<crate::markout::Sha256>,
-    bindings: std::sync::Arc<Revisions<Key>>,
-    // Revision log keyed by market listing so incremental `Rewards::anchors` dirties only the
-    // affected market(s) when a program is added, modified, or moved.
+    // Revision log keyed by market listing so incremental `Rewards::anchors` and
+    // `RewardIndex::jobs` dirty only the affected market(s) when a program changes.
     market_revisions: std::sync::Arc<Revisions<Key>>,
     of_market: std::sync::Arc<BTreeMap<Key, Vec<Key>>>,
     // Per origin, program and side: the open window of each octave.
@@ -2090,7 +2089,6 @@ impl Rewards {
         self.program_prefix.take();
         self.programs = Default::default();
         self.of_market = Default::default();
-        self.bindings = Default::default();
         self.market_revisions = Default::default();
         self.refused.clear();
         self.dirty_grid_markets.clear();
@@ -2128,7 +2126,6 @@ impl Rewards {
         self.program_prefix.take();
         self.programs = Default::default();
         self.of_market = Default::default();
-        self.bindings = Default::default();
         self.market_revisions = Default::default();
         self.refused.clear();
         self.dirty_grid_markets.clear();
@@ -2211,7 +2208,6 @@ impl Rewards {
             programs: self.programs.clone(),
             program_prefix: self.program_prefix.clone(),
             of_market: self.of_market.clone(),
-            bindings: self.bindings.clone(),
             market_revisions: self.market_revisions.clone(),
             open: BTreeMap::new(),
             kinds: self.kinds.clone(),
@@ -2827,7 +2823,6 @@ impl Rewards {
             }
         }
         self.program_prefix.take();
-        std::sync::Arc::make_mut(&mut self.bindings).mark(id.clone());
         std::sync::Arc::make_mut(&mut self.market_revisions).mark(program.market.clone());
         let is_new_market = !self.of_market.contains_key(&program.market);
         let listed = std::sync::Arc::make_mut(&mut self.of_market)
@@ -3466,7 +3461,11 @@ impl Rewards {
             levels: std::cell::OnceCell<std::sync::Arc<(view::Ladder, view::Ladder)>>,
             walks: BTreeMap<Key, (PosQ, QuotedSide, QuotedSide)>,
         }
+        let profile = std::env::var_os("SEMARB_DESK_PROFILE").is_some();
+        let t_jobs_start = profile.then(std::time::Instant::now);
         let jobs = index.jobs(self, scoped, admission).to_vec();
+        let jobs_secs = t_jobs_start.map(|t| t.elapsed().as_secs_f64());
+        let t_prep_start = profile.then(std::time::Instant::now);
         // Cache local-day bounds once per distinct timezone and pre-compute payout release dates
         // and remaining-window seconds ONLY for programs actually referenced by `jobs` (avoiding
         // scanning 500k+ historical/expired entries in `self.programs` on every cut).
@@ -4086,7 +4085,11 @@ impl Rewards {
             }
             Ok((laws, refusals, scoring))
         };
+        let prep_secs = t_prep_start.map(|t| t.elapsed().as_secs_f64());
+        let t_rates_start = profile.then(std::time::Instant::now);
         let results = pricing::ordered("rates", &jobs, score_batch);
+        let rates_secs = t_rates_start.map(|t| t.elapsed().as_secs_f64());
+        let t_merge_start = profile.then(std::time::Instant::now);
         let mut laws = Vec::new();
         let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
         let mut next: std::collections::HashMap<
@@ -4120,7 +4123,8 @@ impl Rewards {
                 }
             }
         }
-        if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+        if profile {
+            let merge_secs = t_merge_start.map(|t| t.elapsed().as_secs_f64());
             let previous = prior
                 .values()
                 .flat_map(|by_listing| by_listing.values())
@@ -4131,6 +4135,7 @@ impl Rewards {
                 "searched_horizons": searches, "retained_horizons": retained,
                 "cut": scoped.cut, "visited": visited, "invalidated": previous - unchanged,
                 "recomputed": visited - unchanged, "unchanged": unchanged,
+                "jobs_s": jobs_secs, "prep_s": prep_secs, "rates_s": rates_secs, "merge_s": merge_secs,
             }));
         }
         index.retained_searches = retained;
@@ -5998,7 +6003,7 @@ mod checkpoint {
     record!(Window { start_ns, price, tail_price, scores, spread_tier, last_ns, factor, integral, filled });
     record!(Program { market, reward, asset, period, target, discount, max_spread, snapshot_seconds,
         anchor_share, both_sides, side_share, whole_level, minimum_payout, payout_business_days });
-    record!(Rewards { rules, waiting, programs, of_market, open, kinds, first_print_ns, refused; derive program_prefix, retention, bindings, market_revisions, grid_cache_cut, grid_cache, grid_time_bounded, dirty_grid_markets, dirty_grid_reset });
+    record!(Rewards { rules, waiting, programs, of_market, open, kinds, first_print_ns, refused; derive program_prefix, retention, market_revisions, grid_cache_cut, grid_cache, grid_time_bounded, dirty_grid_markets, dirty_grid_reset });
 
     impl Store for Period {
         fn save(&self, out: &mut impl Write) -> io::Result<()> {

@@ -5,9 +5,92 @@ use crate::outcome::{
     credal::{OrderRef, OrderedQ},
     menu::AdmissionDelta,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 type Position = (usize, usize);
+
+/// Compact owner set for one deduplicated passive quote key. Over 99.9% of market quotes appear
+/// in a single menu scope (`One`), avoiding per-quote `BTreeSet` allocations and letting
+/// `remap_shifts` update slot indices in place with zero key clones or tree rebuilds.
+enum OwnerSet {
+    One(Position),
+    Many(BTreeSet<Position>),
+}
+
+impl OwnerSet {
+    fn first(&self) -> Option<Position> {
+        match self {
+            Self::One(pos) => Some(*pos),
+            Self::Many(set) => set.first().copied(),
+        }
+    }
+
+    fn insert(&mut self, pos: Position) {
+        match self {
+            Self::One(existing) => {
+                if *existing != pos {
+                    let mut set = BTreeSet::new();
+                    set.insert(*existing);
+                    set.insert(pos);
+                    *self = Self::Many(set);
+                }
+            }
+            Self::Many(set) => {
+                set.insert(pos);
+            }
+        }
+    }
+
+    /// Remove `pos`. Returns `true` when the set became empty.
+    fn remove(&mut self, pos: &Position) -> bool {
+        match self {
+            Self::One(existing) => existing == pos,
+            Self::Many(set) => {
+                set.remove(pos);
+                if set.len() == 1 {
+                    let only = *set.first().expect("single remaining owner");
+                    *self = Self::One(only);
+                    false
+                } else {
+                    set.is_empty()
+                }
+            }
+        }
+    }
+
+    /// Remap all slot indices via `admission.old_to_new` in place. Returns `true` when at least
+    /// one owner survives.
+    fn remap_in_place(&mut self, admission: &AdmissionDelta) -> bool {
+        match self {
+            Self::One((slot, _)) => match admission.old_to_new(*slot) {
+                Some(new_slot) => {
+                    *slot = new_slot;
+                    true
+                }
+                None => false,
+            },
+            Self::Many(set) => {
+                let mut next = BTreeSet::new();
+                for &(old_slot, alt) in set.iter() {
+                    if let Some(new_slot) = admission.old_to_new(old_slot) {
+                        next.insert((new_slot, alt));
+                    }
+                }
+                match next.len() {
+                    0 => false,
+                    1 => {
+                        *self = Self::One(*next.first().expect("single remapped owner"));
+                        true
+                    }
+                    _ => {
+                        *set = next;
+                        true
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Owned equivalent of `OrderKey::sized` with identical ordering, stored per eligible
 /// passive quote so incremental cuts deduplicate only changed slots in O(|changed| log N)
@@ -47,9 +130,9 @@ impl OwnedOrderKey {
 #[derive(Default)]
 pub struct RewardIndex {
     admitted: Option<u64>,
-    cursor: Cursor,
+    market_cursor: Cursor,
     batches: BTreeMap<usize, Vec<(usize, OwnedOrderKey)>>,
-    owners: BTreeMap<OwnedOrderKey, BTreeSet<Position>>,
+    owners: BTreeMap<OwnedOrderKey, OwnerSet>,
     winning: BTreeMap<usize, BTreeSet<usize>>,
     cached_jobs: Vec<(usize, Vec<usize>)>,
     jobs_dirty: bool,
@@ -90,9 +173,9 @@ impl RewardIndex {
                 let Some(set) = self.owners.get_mut(&key) else {
                     continue;
                 };
-                let was_winner = set.first() == Some(&pos);
-                set.remove(&pos);
-                (was_winner, set.first().copied(), set.is_empty())
+                let was_winner = set.first() == Some(pos);
+                let empty = set.remove(&pos);
+                (was_winner, (!empty).then(|| set.first()).flatten(), empty)
             };
             if was_winner {
                 self.win_remove(slot, alt);
@@ -119,10 +202,17 @@ impl RewardIndex {
             }
             let key = OwnedOrderKey::of(leg);
             let pos = (slot, alt);
-            let set = self.owners.entry(key.clone()).or_default();
-            let prev_first = set.first().copied();
-            set.insert(pos);
-            let new_first = *set.first().expect("inserted owner");
+            let (prev_first, new_first) = match self.owners.get_mut(&key) {
+                Some(set) => {
+                    let prev = set.first();
+                    set.insert(pos);
+                    (prev, set.first().expect("inserted owner"))
+                }
+                None => {
+                    self.owners.insert(key.clone(), OwnerSet::One(pos));
+                    (None, pos)
+                }
+            };
             if Some(new_first) != prev_first {
                 if let Some((ps, pa)) = prev_first {
                     self.win_remove(ps, pa);
@@ -136,35 +226,27 @@ impl RewardIndex {
         }
     }
 
+    /// Update shifted slot indices in place without tearing down `self.owners` or cloning any
+    /// `OwnedOrderKey` entries.
     fn remap_shifts(&mut self, admission: &AdmissionDelta) {
         let old_batches = std::mem::take(&mut self.batches);
-        self.owners.clear();
+        for (old_slot, entries) in old_batches {
+            if let Some(new_slot) = admission.old_to_new(old_slot) {
+                self.batches.insert(new_slot, entries);
+            }
+        }
         self.winning.clear();
         self.jobs_dirty = true;
-        for (old_slot, entries) in old_batches {
-            let Some(new_slot) = admission.old_to_new(old_slot) else {
-                continue;
-            };
-            for &(alt, ref key) in &entries {
-                let pos = (new_slot, alt);
-                let set = self.owners.entry(key.clone()).or_default();
-                let prev_first = set.first().copied();
-                set.insert(pos);
-                let new_first = *set.first().expect("remapped owner");
-                if Some(new_first) != prev_first {
-                    if let Some((ps, pa)) = prev_first {
-                        if let Some(alts) = self.winning.get_mut(&ps) {
-                            alts.remove(&pa);
-                            if alts.is_empty() {
-                                self.winning.remove(&ps);
-                            }
-                        }
-                    }
-                    self.winning.entry(new_first.0).or_default().insert(new_first.1);
-                }
+        let winning = &mut self.winning;
+        self.owners.retain(|_, set| {
+            if !set.remap_in_place(admission) {
+                return false;
             }
-            self.batches.insert(new_slot, entries);
-        }
+            if let Some((slot, alt)) = set.first() {
+                winning.entry(slot).or_default().insert(alt);
+            }
+            true
+        });
     }
 
     pub(super) fn jobs(
@@ -174,12 +256,16 @@ impl RewardIndex {
         admission: &AdmissionDelta,
     ) -> &[(usize, Vec<usize>)] {
         assert_eq!(admission.len, scoped.menus.len());
-        let edits = rewards.bindings.since(&mut self.cursor);
-        let incremental = edits.is_some_and(|mut changes| changes.next().is_none())
+        let prog_markets: Option<HashSet<Key>> = rewards
+            .market_revisions
+            .since(&mut self.market_cursor)
+            .map(|iter| iter.cloned().collect());
+        let incremental = prog_markets.is_some()
             && self.admitted.is_some()
             && self.admitted == admission.parent
             && admission.changed.len() < admission.len / 2;
         if incremental {
+            let dirty_prog_markets = prog_markets.expect("checked incremental");
             if admission.has_shifts() {
                 self.remap_shifts(admission);
                 for &slot in &admission.changed {
@@ -192,6 +278,33 @@ impl RewardIndex {
                     self.retire(slot);
                 }
                 for &slot in &admission.changed {
+                    self.retire(slot);
+                    self.insert(rewards, scoped, slot);
+                }
+            }
+            if !dirty_prog_markets.is_empty() {
+                // Re-index only menu slots whose passive quotes touch a market whose program
+                // declaration changed (or previously held an indexed batch for that market).
+                let mut touched: BTreeSet<usize> = BTreeSet::new();
+                for (&slot, entries) in &self.batches {
+                    if entries.iter().any(|(_, key)| dirty_prog_markets.contains(&key.listing)) {
+                        touched.insert(slot);
+                    }
+                }
+                for (slot, menu) in scoped.menus.iter().enumerate() {
+                    if touched.contains(&slot) {
+                        continue;
+                    }
+                    let orders = &menu.alternatives;
+                    if orders
+                        .passive_quotes()
+                        .iter()
+                        .any(|&alt| dirty_prog_markets.contains(&orders[alt].legs[0].listing))
+                    {
+                        touched.insert(slot);
+                    }
+                }
+                for slot in touched {
                     self.retire(slot);
                     self.insert(rewards, scoped, slot);
                 }
