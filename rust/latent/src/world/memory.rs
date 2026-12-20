@@ -329,9 +329,13 @@ pub(super) struct Memory {
     kinds: Vec<usize>,
     /// Whether each tracked subject has reached an ended/settled/closed lifecycle state.
     ended: Vec<bool>,
+    /// Whether each row slot has been evicted from hot memory and is awaiting reuse.
+    retired: Vec<bool>,
     /// Per row, where its text code is in `codes`.
     coded: Vec<Option<usize>>,
     codes: Vec<Code>,
+    /// Freed indices inside `codes` ready for reuse when evicted rows are recycled.
+    free_codes: Vec<usize>,
     places: Vec<Option<Place>>,
     /// Per row, whether a `Basis::State` subject's physical vector moved since the last `settle`
     /// or `recall` and still needs nearest-centroid reassignment (amortizing `O(centroids * P)`
@@ -350,8 +354,10 @@ impl Default for Memory {
             recall: None,
             kinds: Vec::new(),
             ended: Vec::new(),
+            retired: Vec::new(),
             coded: Vec::new(),
             codes: Vec::new(),
+            free_codes: Vec::new(),
             places: Vec::new(),
             state_dirty: Vec::new(),
             dirty_state_rows: Vec::new(),
@@ -382,17 +388,51 @@ impl Memory {
             ..Memory::default()
         };
     }
-    /// Take `row`, a subject first tracked, of `kind`; it starts live and is placed at settle.
+    /// Take `row`, a subject first tracked (or recycled from an evicted slot), of `kind`;
+    /// it starts live and is placed at settle.
     pub(super) fn track(&mut self, row: usize, kind: usize) -> Result<(), String> {
-        if row != self.kinds.len() || kind >= SUBJECT_KINDS {
+        if kind >= SUBJECT_KINDS {
             return Err("memory rows out of step with the history".into());
         }
-        self.kinds.push(kind);
-        self.ended.push(false);
-        self.coded.push(None);
-        self.places.push(None);
-        self.state_dirty.push(false);
-        self.pending.push(row);
+        if row == self.kinds.len() {
+            self.kinds.push(kind);
+            self.ended.push(false);
+            self.retired.push(false);
+            self.coded.push(None);
+            self.places.push(None);
+            self.state_dirty.push(false);
+            self.pending.push(row);
+            return Ok(());
+        }
+        if row < self.kinds.len() && self.retired[row] {
+            self.kinds[row] = kind;
+            self.ended[row] = false;
+            self.retired[row] = false;
+            self.coded[row] = None;
+            self.places[row] = None;
+            self.state_dirty[row] = false;
+            self.pending.push(row);
+            return Ok(());
+        }
+        Err("memory rows out of step with the history".into())
+    }
+    /// Evict `row` from all recall partitions and reclaim its text-code slot for future reuse.
+    pub(super) fn forget(&mut self, row: usize, latest: &Physical) -> Result<(), String> {
+        if row >= self.kinds.len() {
+            return Err("evicting an untracked subject".into());
+        }
+        if self.retired[row] {
+            return Ok(());
+        }
+        if self.places[row].is_some() {
+            let content = self.content(row, latest);
+            self.remove(row, &content)?;
+        }
+        if let Some(code_idx) = self.coded[row].take() {
+            self.free_codes.push(code_idx);
+        }
+        self.state_dirty[row] = false;
+        self.retired[row] = true;
         Ok(())
     }
     pub(super) fn code(&self, row: usize) -> Option<&Code> {
@@ -469,6 +509,9 @@ impl Memory {
             return Ok(());
         }
         for row in std::mem::take(&mut self.dirty_state_rows) {
+            if !self.state_dirty[row] || self.retired[row] {
+                continue;
+            }
             self.state_dirty[row] = false;
             let Some(place) = self.places.get(row).copied().flatten() else {
                 continue;
@@ -510,8 +553,18 @@ impl Memory {
         match self.coded[row] {
             Some(at) => self.codes[at] = code,
             None => {
-                self.coded[row] = Some(self.codes.len());
-                self.codes.push(code);
+                let at = match self.free_codes.pop() {
+                    Some(slot) => {
+                        self.codes[slot] = code;
+                        slot
+                    }
+                    None => {
+                        let slot = self.codes.len();
+                        self.codes.push(code);
+                        slot
+                    }
+                };
+                self.coded[row] = Some(at);
             }
         }
         Ok(())
@@ -570,7 +623,7 @@ impl Memory {
         self.flush_dirty_state(latest)?;
         let mut arriving: BTreeMap<(usize, Basis), Vec<usize>> = BTreeMap::new();
         for row in std::mem::take(&mut self.pending) {
-            if self.places[row].is_some() {
+            if self.retired[row] || self.places[row].is_some() {
                 continue;
             }
             let basis = match self.coded[row] {
@@ -582,13 +635,18 @@ impl Memory {
                 .or_default()
                 .push(row);
         }
-        for ((stratum, basis), rows) in arriving {
+        for ((stratum, basis), mut rows) in arriving {
+            rows.sort_unstable();
+            rows.dedup();
             let part = self.partitions[stratum].part(basis);
             if part.arrived + rows.len() >= part.built {
                 self.rebuild(stratum, basis, rows, latest)?;
                 continue;
             }
             for row in rows {
+                if self.places[row].is_some() {
+                    continue;
+                }
                 let list = nearest(
                     self.basis_vector(row, basis, latest)?,
                     &self.partitions[stratum].part(basis).centroids,

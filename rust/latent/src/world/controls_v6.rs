@@ -1654,3 +1654,183 @@ fn stage2_tighten_controls_weight_decay_survival_alpha_structured_recall_and_rep
 
     Ok(())
 }
+
+/// Regression control: `MarginalAnchor::OrderPayoff` defines `paid` as whether the order's OWN
+/// side pays (`YES` pays for `Side::Buy`, `NO` pays `1 - P(YES)` for `Side::Sell`). Both the
+/// general `scores_and_hidden` path and the vectorized `scores_and_hidden_4cell_batch` path must
+/// honor `intervention.side` identically so `Side::Sell` joints anchor `paid = true` to `1 - P(YES)`.
+#[test]
+fn control_5b_sell_order_payoff_inverts_yes_settlement_anchor(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use super::physical::P;
+    let reader_dir = reader_path()?;
+    let dev = super::device("flex")?;
+    let arch = Architecture {
+        width: 32,
+        heads: 4,
+        blocks: 1,
+        scales: 2,
+        neighbors: 4,
+        probes: 4,
+        recall: 8,
+    };
+    let mut trainer = Trainer::new(&reader_dir, dev, arch)?;
+    let tape = [0x55u8; 32];
+    let obs = Arc::new(Observation {
+        tape,
+        cut: 10,
+        at: Stamp {
+            wall_ns: 10_000_000_000,
+            monotonic_ns: 10_000_000_000,
+        },
+        listing: (b"kalshi".to_vec(), b"KXBTC-SELL-CHECK".to_vec()),
+        origin: "kalshi".into(),
+        book_seq: Some(10),
+        sources: Vec::new(),
+        missing_sources: 0,
+        one_in: 1,
+        bid: Some(0.80),
+        ask: Some(0.82),
+        last_print: Some(0.81),
+        payout_limit: Some(1.0),
+        settlement_scale: Some(1.0),
+        reference_scale: Some(1.0),
+        quotes: [
+            Some(super::Quote {
+                price: cents(80),
+                tick: PosQ::unit_fraction(PosMag::from_u64(100).expect("100")),
+            }),
+            Some(super::Quote {
+                price: cents(82),
+                tick: PosQ::unit_fraction(PosMag::from_u64(100).expect("100")),
+            }),
+            None,
+        ],
+        realized_vol_ticks: 0.5,
+        recent_flow_rate: 3.0,
+        recall_max_sim: 0.9,
+        latest: Arc::new([0.0f32; P]),
+        neighbors: Arc::new(Vec::new()),
+        statements: Vec::new(),
+        declaration: Arc::new([0.0f32; super::history::F]),
+        filtered: Arc::new(vec![[0.0f32; P]; arch.scales]),
+        filtered_std: Arc::new(vec![[0.1f32; P]; arch.scales]),
+        filtered_grad: Arc::new(vec![[0.0f32; P]; arch.scales]),
+        filter_rates: Arc::new(vec![1.0, 0.2]),
+        event_filtered: Arc::new([0.0f32; P]),
+        event_filtered_std: Arc::new([0.1f32; P]),
+        event_filtered_grad: Arc::new([0.0f32; P]),
+        event_rate: 0.5,
+        own: Arc::new([0.0f32; super::history::F]),
+        touch: [0.0f32; super::history::TOUCH],
+    });
+
+    let make_domain = |side: Side| {
+        let act = Intervention {
+            side,
+            price: cents(80),
+            quantity: Q::from_u64(5),
+            arrival_ns: Some(5_000_000),
+            immediate: true,
+            post_only: false,
+            basis: Basis::Displayed,
+            one_in: 1,
+            context: OrderContext {
+                has_same_touch: true,
+                has_opp_touch: true,
+                has_full_depth: true,
+                executable_ratio: 1.0,
+                ..OrderContext::default()
+            },
+        };
+        Native {
+            scope: vec![Arc::clone(&obs)],
+            outcomes: [(true, true), (true, false), (false, true), (false, false)]
+                .into_iter()
+                .map(|(whole, paid)| {
+                    vec![Award {
+                        amount: None,
+                        due_after_ns: None,
+                        asset_matches_quote: false,
+                        terms: Vec::new(),
+                        marginal: Some(MarginalAnchor::OrderPayoff {
+                            intervention: act.clone(),
+                            horizon_ns: 60_000_000_000,
+                            whole,
+                            paid,
+                        }),
+                    }]
+                })
+                .collect(),
+        }
+    };
+
+    let buy_dom = make_domain(Side::Buy);
+    let sell_dom = make_domain(Side::Sell);
+
+    let (p_buy, _) = trainer.distribution_with_epistemic(&buy_dom)?;
+    let (p_sell, _) = trainer.distribution_with_epistemic(&sell_dom)?;
+    let p_buy_marg = trainer.distribution_marginal_ablation(&buy_dom, false)?;
+    let p_sell_marg = trainer.distribution_marginal_ablation(&sell_dom, false)?;
+
+    // Cells are [(whole=T, paid=T), (whole=T, paid=F), (whole=F, paid=T), (whole=F, paid=F)].
+    let buy_p_paid = p_buy[0] + p_buy[2];
+    let sell_p_paid = p_sell[0] + p_sell[2];
+
+    // Binary market quoted ~0.81 YES: at step 0 (zero-init residuals), Buy must anchor paid ~0.81
+    // and Sell must anchor paid ~0.19 (complement = 1.0 - buy_p_paid).
+    assert!(
+        buy_p_paid > 0.70 && buy_p_paid < 0.90,
+        "Buy OrderPayoff must anchor P(paid) near P(YES)~0.81, got {buy_p_paid}"
+    );
+    assert!(
+        sell_p_paid > 0.10 && sell_p_paid < 0.30,
+        "Sell OrderPayoff must anchor P(paid) near P(NO)=1-P(YES)~0.19, got {sell_p_paid}"
+    );
+    assert!(
+        ((buy_p_paid + sell_p_paid) - 1.0).abs() < 1e-4,
+        "Buy + Sell step-0 anchored P(paid) must sum to 1.0, got {buy_p_paid} + {sell_p_paid}"
+    );
+    for i in 0..4 {
+        assert!((p_buy[i] - p_buy_marg[i]).abs() < 1e-5);
+        assert!((p_sell[i] - p_sell_marg[i]).abs() < 1e-5);
+    }
+
+    // Verify vectorized 4-cell batch path produces aligned low loss on both Buy (YES paid) and
+    // Sell (NO did not pay -> YES paid) simultaneously.
+    let rates = Rates {
+        reader: 0.0,
+        heads: 1e-4,
+        warmup: 1,
+        clip: Some(1.0),
+        weight_decay: 0.0,
+        min_heads: 1e-4,
+        total_steps: Some(4),
+    };
+    let step = trainer.fit(
+        11,
+        &[
+            Example {
+                usable: 11,
+                target: Target::Native {
+                    domain: buy_dom,
+                    compatible: vec![true, false, false, false],
+                },
+            },
+            Example {
+                usable: 11,
+                target: Target::Native {
+                    domain: sell_dom,
+                    compatible: vec![false, true, false, false],
+                },
+            },
+        ],
+        &rates,
+    )?;
+    assert!(
+        step.loss.is_finite() && step.loss < 0.6,
+        "Aligned Buy (YES paid) + Sell (NO didn't pay -> YES paid) must both have low step-0 NLL (< 0.6), got {}",
+        step.loss
+    );
+    Ok(())
+}

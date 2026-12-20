@@ -234,9 +234,12 @@ pub(super) struct Sampler {
     /// Last canonical digest seen per parent agreement so identical repeated REST polls skip
     /// descendant tree walks completely.
     last_parent_digest: BTreeMap<Key, [u8; 32]>,
-    /// Monotonic epoch bumped ONLY on `VenueTermDeclared` (venue-wide fee/spec/denomination rules),
-    /// invalidating cached `admit` verdicts in O(1) without rescanning unchanged books every 8 s.
-    terms_epoch: u64,
+    /// Last seen structural `VenueTermRecord` per term `id` so identical repeated REST polls
+    /// (`rest/series/fee_changes`, `rest/markets`, etc.) never trigger full-origin recounts.
+    seen_venue_terms: BTreeMap<String, view::VenueTermRecord>,
+    /// Per-origin monotonic epoch bumped ONLY when a genuinely new or modified structural
+    /// `VenueTermDeclared` arrives for that origin (never cross-contaminating other origins).
+    terms_epoch_by_origin: BTreeMap<String, u64>,
     /// Tape between two counts of an origin's books a request labels.
     recount: u64,
     pub census: Census,
@@ -295,7 +298,8 @@ impl Sampler {
             children_of: BTreeMap::new(),
             dirty_parents: BTreeSet::new(),
             last_parent_digest: BTreeMap::new(),
-            terms_epoch: 1,
+            seen_venue_terms: BTreeMap::new(),
+            terms_epoch_by_origin: BTreeMap::new(),
             recount: RECOUNT_NS,
             census: Census::default(),
         })
@@ -495,7 +499,20 @@ impl Sampler {
                 }
                 Event::VenueTermDeclared(rec) => {
                     if !matches!(rec.rule, view::VenueTermRule::RestingReward(_)) {
-                        self.terms_epoch += 1;
+                        let changed = match self.seen_venue_terms.get(&rec.id) {
+                            Some(existing) if existing == rec => false,
+                            Some(_) | None => {
+                                self.seen_venue_terms.insert(rec.id.clone(), rec.clone());
+                                true
+                            }
+                        };
+                        if changed {
+                            let epoch = self
+                                .terms_epoch_by_origin
+                                .entry(rec.origin.clone())
+                                .or_insert(1);
+                            *epoch += 1;
+                        }
                     }
                 }
                 Event::TradePrint { .. }
@@ -597,13 +614,7 @@ impl Sampler {
         due: u64,
         admit: &mut dyn FnMut(&str, &Agreement) -> Result<(), String>,
     ) -> Result<Vec<Draw>, String> {
-        let (seed, run, budget, recount, terms_epoch) = (
-            self.seed,
-            self.run,
-            self.budget,
-            self.recount,
-            self.terms_epoch,
-        );
+        let (seed, run, budget, recount) = (self.seed, self.run, self.budget, self.recount);
         let any_recount_due = !self.dirty_parents.is_empty()
             && self.books.values().any(|books| {
                 books
@@ -615,9 +626,13 @@ impl Sampler {
         }
         let mut out = Vec::new();
         for (origin, books) in &mut self.books {
+            let terms_epoch = *self
+                .terms_epoch_by_origin
+                .entry(origin.clone())
+                .or_insert(1);
             // The origin's count, where its last is a count's interval of tape old or it has none.
             // Re-evaluate `admit` ONLY for books that are newly seen, dirtied by a listing or
-            // lifecycle event, or older than `terms_epoch` (VenueTermDeclared / AgreementTerms).
+            // lifecycle event, or older than this origin's `terms_epoch`.
             if books.counted.is_none_or(|at| due.checked_sub(at).is_none_or(|ago| ago >= recount)) {
                 let mut checked = 0u64;
                 for standing in &mut books.standing {

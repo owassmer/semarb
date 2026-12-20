@@ -2262,7 +2262,13 @@ impl World {
                             (&settle_odds, settle_slots.get(&claim_idx))
                         {
                             let o = odds_all.clone().narrow(0, slot, 1);
-                            let lp = if *paid {
+                            // `paid` on `OrderPayoff` denotes whether the order's own side pays:
+                            // `YES` pays for `Side::Buy`, while `NO` pays (`1 - P(YES)`) for `Side::Sell`.
+                            let yes_paid = match intervention.side {
+                                exact::schema::Side::Buy => *paid,
+                                exact::schema::Side::Sell => !*paid,
+                            };
+                            let lp = if yes_paid {
                                 softplus(o.neg()).neg()
                             } else {
                                 softplus(o).neg()
@@ -2385,7 +2391,11 @@ impl World {
                     });
                     fill_pushed = true;
                 }
-                paid_mask.push(f32::from(*paid));
+                let yes_paid = match intervention.side {
+                    exact::schema::Side::Buy => *paid,
+                    exact::schema::Side::Sell => !*paid,
+                };
+                paid_mask.push(f32::from(yes_paid));
                 whole_mask.push(f32::from(*whole));
             }
         }

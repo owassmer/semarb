@@ -216,12 +216,17 @@ fn event_carries_market_activity(event: &Event) -> bool {
 struct Track {
     /// [`Subject::kind`] of the subject tracked.
     kind: usize,
+    /// Canonical subject storage key (owned so `evict_ended` removes `rows` / `stream_labels` in O(1)).
+    key: Vec<u8>,
+    /// Scoped agreement key for `Subject::Agreement`, clearing `last_scale` on eviction.
+    listing_key: Option<Key>,
     wall: u64,
     latest: Physical,
     anchor: Anchor64,
     samples: u64,
     has_market_activity: bool,
     queued_for_coding: bool,
+    retired: bool,
     multi: Option<Box<MultiScale>>,
     event_filtered: Physical,
     event_filtered_sq: Physical,
@@ -243,6 +248,8 @@ pub struct History {
     /// Each tracked subject's row, by its key (`O(1)` lookup without per-tick tree traversal).
     rows: HashMap<Vec<u8>, usize>,
     tracks: Vec<Track>,
+    /// Recycled `tracks` / `memory` row indices freed by [`History::evict_ended`].
+    free_rows: Vec<usize>,
     /// Observable desk intervention features (`Subject::Intervention`) kept isolated from public tracks.
     intervention_latest: BTreeMap<Vec<u8>, Features>,
     memory: super::memory::Memory,
@@ -509,6 +516,70 @@ impl History {
 
     pub fn next(&self) -> u64 {
         self.next
+    }
+
+    /// Number of currently tracked non-retired subjects in hot memory.
+    pub fn active_tracks(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Total allocated slot capacity (reused in O(1) via `free_rows` after eviction).
+    pub fn track_slots(&self) -> usize {
+        self.tracks.len()
+    }
+
+    /// Evict settled/closed/ended subjects from hot memory while preserving 100% of live
+    /// subjects, 100% of `Subject::Source` and live/registered `Subject::Reported` feeds, and
+    /// up to `max_ended_exemplars` most recently active ended `Agreement`s for recall.
+    ///
+    /// Freed `tracks` and `memory` slots recycle in O(1) as new subjects arrive so live RAM
+    /// remains strictly proportional to active markets (`< 100 MB`) over unbounded sessions.
+    pub fn evict_ended(&mut self, max_ended_exemplars: usize) -> Result<usize, String> {
+        const KIND_AGREEMENT: usize = 0;
+        // classified(wire_fact): Subject::Reported::kind() == 3
+        const KIND_REPORTED: usize = 3;
+
+        let mut ended_agreements: Vec<(u64, usize)> = Vec::new();
+        let mut to_evict: Vec<usize> = Vec::new();
+        for (row, track) in self.tracks.iter().enumerate() {
+            if track.retired || !track.anchor.ended {
+                continue;
+            }
+            if track.kind == KIND_AGREEMENT {
+                ended_agreements.push((track.wall, row));
+            } else if track.kind == KIND_REPORTED && track.samples <= 1 {
+                to_evict.push(row);
+            }
+        }
+        if ended_agreements.len() > max_ended_exemplars {
+            // Keep the `max_ended_exemplars` most recently updated ended agreements as recall
+            // exemplars; evict all older ended agreements (including dead zero-state parlays).
+            ended_agreements.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            for &(_, row) in &ended_agreements[max_ended_exemplars..] {
+                to_evict.push(row);
+            }
+        }
+        if to_evict.is_empty() {
+            return Ok(0);
+        }
+        for &row in &to_evict {
+            let latest = self.tracks[row].latest;
+            self.memory.forget(row, &latest)?;
+            let track = &mut self.tracks[row];
+            self.rows.remove(&track.key);
+            self.stream_labels.remove(&track.key);
+            if let Some(lk) = track.listing_key.take() {
+                self.last_scale.remove(&lk);
+            }
+            track.key.clear();
+            track.key.shrink_to_fit();
+            track.multi = None;
+            track.retired = true;
+            track.queued_for_coding = false;
+            self.free_rows.push(row);
+        }
+        self.uncoded.retain(|(_, row)| !self.tracks[*row].retired);
+        Ok(to_evict.len())
     }
 
     pub fn reset(&mut self, next: u64) -> Result<(), String> {
@@ -1011,29 +1082,48 @@ impl History {
                             Subject::Agreement(_) => activity && !ended,
                             Subject::Intervention(_) | Subject::Desk => false,
                         };
+                        let listing_key = match &subject {
+                            Subject::Agreement(a) => Some(scoped_key(a.id())),
+                            Subject::Intervention(_)
+                            | Subject::Source(_)
+                            | Subject::Reported { .. }
+                            | Subject::Desk => None,
+                        };
                         let track = Track {
                             kind: subject.kind(),
+                            key: key_buf.clone(),
+                            listing_key,
                             wall: stamp.wall_ns,
                             latest,
                             anchor,
                             samples: 1,
                             has_market_activity: activity,
                             queued_for_coding: queue_now,
+                            retired: false,
                             multi: None,
                             event_filtered,
                             event_filtered_sq,
                             event_filtered_grad: [0.0; P],
                         };
-                        let new_row = self.tracks.len();
+                        let new_row = match self.free_rows.pop() {
+                            Some(r) => {
+                                self.tracks[r] = track;
+                                r
+                            }
+                            None => {
+                                let r = self.tracks.len();
+                                self.tracks.push(track);
+                                r
+                            }
+                        };
                         self.memory.track(new_row, subject.kind())?;
                         if ended {
-                            self.memory.set_ended(new_row, true, &track.latest)?;
+                            self.memory.set_ended(new_row, true, &self.tracks[new_row].latest)?;
                         }
                         if queue_now {
                             self.uncoded.push((subject.clone(), new_row));
                         }
                         self.rows.insert(key_buf.clone(), new_row);
-                        self.tracks.push(track);
                     }
                 }
             }
@@ -2059,6 +2149,163 @@ mod tests {
             !stmts.is_empty() && !stmts[0].tokens.is_empty(),
             "Subject::Reported must produce non-empty declarative text tokens"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn evict_ended_reclaims_settled_slots_and_preserves_live_recall(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut h = History::with_rates(vec![1.0], 0.5)?;
+        h.register_series_descriptors(vec![SeriesDescriptor {
+            publisher: "cfbenchmarks".into(),
+            measure: "index".into(),
+            roles: vec![],
+            unit: "USD".into(),
+            subject_registry: None,
+        }]);
+        let mut folded = view::Folded::default();
+        let mut cut = 0u64;
+        let mut apply_ev = |h: &mut History, wall_ns: u64, ev: Event| -> Result<(), String> {
+            let stamp = Stamp {
+                wall_ns,
+                monotonic_ns: wall_ns,
+            };
+            folded.apply(cut, stamp, &ev);
+            let tr = Transition {
+                cut,
+                stamp,
+                ops: vec![Op::Apply {
+                    event: ev,
+                    sequenced: true,
+                    sending_wall_ns: None,
+                }],
+            };
+            cut += 1;
+            h.advance(&folded, &tr)
+        };
+
+        // 1. Live agreement + registered live Reported stream.
+        let src = Source::of(Scoped::of(b"test", b"catalog"));
+        let live_ag = Agreement::of(Scoped::of(b"test", b"LIVE-1"));
+        apply_ev(
+            &mut h,
+            1_000,
+            Event::ListingDeclared {
+                listing: live_ag.clone(),
+                constituting_source: src.clone(),
+                params: Vec::new(),
+                legs: Vec::new(),
+            },
+        )?;
+        let brti_party = Party::of(Scoped::of(b"party", b"cfbenchmarks"));
+        let brti_qty = Quantity::of(Scoped::of(b"index", b"BRTI"));
+        apply_ev(
+            &mut h,
+            1_100,
+            Event::StreamTick {
+                party: brti_party.clone(),
+                quantity: brti_qty.clone(),
+                stream_label: "BRTI".into(),
+                value: Q::from_u64(95_000),
+                unit: exact::unit::UnitSpec::of(
+                    exact::unit::Dimension::Ratio,
+                    exact::unit::Denominator::One,
+                    exact::num::PosQ::one(),
+                ),
+                valid_at: None,
+            },
+        )?;
+
+        // 2. 10 ended agreements + 5 one-shot unregistered sports ticks.
+        for i in 0..10u64 {
+            let ag = Agreement::of(Scoped::of(b"test", format!("ENDED-{i}").as_bytes()));
+            let ts = 2_000 + i * 10;
+            apply_ev(
+                &mut h,
+                ts,
+                Event::ListingDeclared {
+                    listing: ag.clone(),
+                    constituting_source: src.clone(),
+                    params: Vec::new(),
+                    legs: Vec::new(),
+                },
+            )?;
+            apply_ev(
+                &mut h,
+                ts + 1,
+                Event::SettlementFinalized { listing: ag },
+            )?;
+        }
+        for i in 0..5u64 {
+            let p = Party::of(Scoped::of(b"party", b"sports"));
+            let q = Quantity::of(Scoped::of(b"play", format!("PLAY-{i}").as_bytes()));
+            apply_ev(
+                &mut h,
+                3_000 + i,
+                Event::StreamTick {
+                    party: p,
+                    quantity: q,
+                    stream_label: format!("play-{i}"),
+                    value: Q::from_u64(1),
+                    unit: exact::unit::UnitSpec::of(
+                        exact::unit::Dimension::Ratio,
+                        exact::unit::Denominator::One,
+                        exact::num::PosQ::one(),
+                    ),
+                    valid_at: None,
+                },
+            )?;
+        }
+
+        // Settle memory before eviction so IVF partitions hold all 17 rows.
+        {
+            let tracks = &h.tracks;
+            h.memory.settle(&|r| &tracks[r].latest)?;
+        }
+
+        assert_eq!(h.active_tracks(), 17);
+        let slots_before = h.track_slots();
+        assert_eq!(slots_before, 17);
+
+        // Keep at most 3 ended agreement exemplars: evicts 7 older ended agreements + 5 1-tick sports = 12.
+        let evicted = h.evict_ended(3)?;
+        assert_eq!(evicted, 12);
+        assert_eq!(h.active_tracks(), 5);
+        assert!(h.track(&Subject::Agreement(live_ag).key()).is_some());
+        assert!(h
+            .track(&Subject::Reported { party: brti_party, quantity: brti_qty }.key())
+            .is_some());
+        // Newest 3 ended agreements (ENDED-7, ENDED-8, ENDED-9) remain as recall exemplars.
+        for i in 7..10u64 {
+            let ag = Agreement::of(Scoped::of(b"test", format!("ENDED-{i}").as_bytes()));
+            assert!(h.track(&Subject::Agreement(ag).key()).is_some());
+        }
+        for i in 0..7u64 {
+            let ag = Agreement::of(Scoped::of(b"test", format!("ENDED-{i}").as_bytes()));
+            assert!(h.track(&Subject::Agreement(ag).key()).is_none());
+        }
+
+        // 10 brand-new agreements must recycle freed slots in O(1) without growing track_slots(),
+        // and Memory::settle must succeed cleanly over the recycled slots without double-inserts.
+        for i in 0..10u64 {
+            let ag = Agreement::of(Scoped::of(b"test", format!("FRESH-{i}").as_bytes()));
+            apply_ev(
+                &mut h,
+                4_000 + i,
+                Event::ListingDeclared {
+                    listing: ag,
+                    constituting_source: src.clone(),
+                    params: Vec::new(),
+                    legs: Vec::new(),
+                },
+            )?;
+        }
+        {
+            let tracks = &h.tracks;
+            h.memory.settle(&|r| &tracks[r].latest)?;
+        }
+        assert_eq!(h.track_slots(), slots_before);
+        assert_eq!(h.active_tracks(), 15);
         Ok(())
     }
 }
