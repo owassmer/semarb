@@ -167,7 +167,6 @@ impl View {
             word: catalog.word,
             decision_receipt: custody.decision_receipt,
             declared: catalog.declared,
-            semantic_declared: catalog.semantic_declared,
             names: catalog.names,
             listings: catalog.listings,
             listing_codes: catalog.listing_codes,
@@ -220,6 +219,7 @@ impl View {
             term_changes: Default::default(),
             rfq_deadlines: Default::default(),
             structural_terms_cache: Default::default(),
+            semantic_declared: Default::default(),
             custody_only: false,
         };
         if let Some(stamp) = joined.last_stamp {

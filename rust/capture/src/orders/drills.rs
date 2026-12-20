@@ -3711,7 +3711,7 @@ mod guard_cancel_drills {
         let actual_digest = ledger
             .now({
                 let decl_key = decl_key.clone();
-                move |folded| folded.view.semantic_declared(&decl_key).copied()
+                move |folded| folded.view.semantic_declared(&decl_key)
             })
             .expect("synced")
             .expect("KXKA declaration digest in custody");
@@ -4022,7 +4022,7 @@ mod guard_cancel_drills {
         let actual_digest = ledger
             .now({
                 let decl_key = decl_key.clone();
-                move |folded| folded.view.semantic_declared(&decl_key).copied()
+                move |folded| folded.view.semantic_declared(&decl_key)
             })
             .expect("synced")
             .expect("KXKA declaration digest in custody");

@@ -35,7 +35,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use exact::name::Agreement;
+use exact::name::{Agreement, Scoped};
 
 use super::{Key, View};
 use crate::event::{scoped_key, Event};
@@ -470,6 +470,10 @@ impl View {
                 continue;
             }
             if let Some(removed) = self.agreements.remove(&key) {
+                self.semantic_declared.remove(&crate::event::declaration_key(
+                    b'A',
+                    &Scoped::of(&key.0, &key.1),
+                ));
                 for param in &removed.params {
                     if let super::stored::Value::Agreement(parent) = &param.value {
                         let parent_key = self.names.key(*parent);
@@ -564,6 +568,10 @@ impl View {
         }
         self.retirement.ended_held.remove(key);
         if let Some(stored) = self.listings.remove(key) {
+            self.semantic_declared.remove(&crate::event::declaration_key(
+                b'L',
+                &Scoped::of(&key.0, &key.1),
+            ));
             if self.agreements.contains_key(key) {
                 self.retirement.retired_parents.insert(key.clone());
             }

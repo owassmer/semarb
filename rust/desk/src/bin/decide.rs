@@ -1159,7 +1159,7 @@ fn refresh_semantic_listing(
 ) {
     let ag = Agreement::of(Name::of(&listing_key.0, &listing_key.1));
     let decl_key = view::declaration_key(b'L', ag.id());
-    if let Some(&d) = view.view.semantic_declared(&decl_key) {
+    if let Some(d) = view.view.semantic_declared(&decl_key) {
         snap.declared.insert(decl_key, d);
     } else {
         snap.declared.remove(&decl_key);
@@ -1184,7 +1184,7 @@ fn refresh_semantic_listing(
         for anc in lineage.into_iter().skip(1) {
             let anc_ag = Agreement::of(Name::of(&anc.0, &anc.1));
             let ak = view::declaration_key(b'A', anc_ag.id());
-            if let Some(&ad) = view.view.semantic_declared(&ak) {
+            if let Some(ad) = view.view.semantic_declared(&ak) {
                 snap.declared.insert(ak.clone(), ad);
                 by_ancestor
                     .entry(ak.clone())
@@ -1709,7 +1709,7 @@ impl Folding {
                 }
             }
             for ak in agreement_digests {
-                if let Some(&ad) = view.view.semantic_declared(&ak) {
+                if let Some(ad) = view.view.semantic_declared(&ak) {
                     snap.declared.insert(ak, ad);
                 } else {
                     snap.declared.remove(&ak);
