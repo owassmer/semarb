@@ -725,47 +725,171 @@ fn blocks_refinement(
     Ok(blocking_witness(domain, units, held, prices, endpoint, high, terms)?.is_some())
 }
 
-/// Remove the single worst-contributing changed scope (preserving multi-leg intra-scope hedges),
-/// or the single worst-contributing changed column when all changed legs share one scope, on a
-/// blocking witness world `witness`.
+fn scope_row_owners(domain: &FactoredDomain) -> Vec<Option<usize>> {
+    let mut owners: Vec<Option<usize>> = vec![None; domain.bounds.len()];
+    let mut shared: Vec<bool> = vec![false; domain.bounds.len()];
+    for atom in &domain.atoms {
+        shared[atom.row] = true;
+    }
+    for (s, scope) in domain.scopes.iter().enumerate() {
+        for term in &scope.terms {
+            if shared[term.row] {
+                continue;
+            }
+            match owners[term.row] {
+                None => owners[term.row] = Some(s),
+                Some(prev) if prev == s => {}
+                Some(_) => {
+                    owners[term.row] = None;
+                    shared[term.row] = true;
+                }
+            }
+        }
+    }
+    for (owner, is_shared) in owners.iter_mut().zip(shared) {
+        if is_shared {
+            *owner = None;
+        }
+    }
+    owners
+}
+
+/// Net reduced-cost contribution of `scope` on `witness` under nonnegative credal prices `prices`
+/// and curvature slope `1 / endpoint`:
+///   `cash_s(witness) / endpoint + sum_{r owned by s} prices[r] * b[r] - sum_{active terms t} prices[t.row] * t.coeff`.
+/// Genuine winning trades have `net > 0` even on the adversary's worst-case blocking witness;
+/// Fréchet-poisoned or negative-edge scopes have `net <= 0`.
+#[allow(clippy::too_many_arguments)]
+fn scope_net_witness_score(
+    domain: &FactoredDomain,
+    s: usize,
+    units: &[Q],
+    held: &[Q],
+    witness: &FactoredPoint,
+    prices: &[Q],
+    endpoint: &Q,
+    owned_rows: &[Vec<usize>],
+) -> Result<Q> {
+    let scope = &domain.scopes[s];
+    let w = witness.worlds[s];
+    let mut net_cash = Q::zero();
+    for (l, leg) in scope.legs.iter().enumerate() {
+        let j = leg.column;
+        if units[j] != held[j] && witness.fills[s][l] {
+            let dx = units[j].sub(&held[j]);
+            net_cash = net_cash.add(&dx.mul(&leg.cash[w]));
+        }
+    }
+    let mut score = if net_cash.is_zero() {
+        Q::zero()
+    } else {
+        q_div(&net_cash, endpoint)?
+    };
+    for &r in &owned_rows[s] {
+        if !prices[r].is_zero() && !domain.bounds[r].is_zero() {
+            score = score.add(&prices[r].mul(&domain.bounds[r]));
+        }
+    }
+    for term in &scope.terms {
+        if term.world == w
+            && !prices[term.row].is_zero()
+            && term.legs.iter().all(|&l| witness.fills[s][l])
+        {
+            score = score.sub(&prices[term.row].mul(&term.coefficient));
+        }
+    }
+    Ok(score)
+}
+
+/// Remove Fréchet-poisoned / negative-net scopes in one batch (or binary-halve an over-sized
+/// Kelly scope set by edge-per-risk-dollar), preserving winning multi-leg intra-scope hedges.
 fn prune_blocking_scope_or_leg(
     domain: &FactoredDomain,
     units: &mut [Q],
     held: &[Q],
     witness: &FactoredPoint,
-) -> bool {
-    let mut changed_scopes: Vec<(usize, Q)> = Vec::new();
+    dual_hint: Option<(&[Q], &Q)>,
+    lin_prices: &[Q],
+    owned_rows: &[Vec<usize>],
+) -> Result<bool> {
+    let mut changed_scopes: Vec<usize> = Vec::new();
     for (s, scope) in domain.scopes.iter().enumerate() {
-        let w = witness.worlds[s];
-        let mut has_change = false;
-        let mut net_cash = Q::zero();
-        for (l, leg) in scope.legs.iter().enumerate() {
-            let j = leg.column;
-            if units[j] != held[j] {
-                has_change = true;
-                if witness.fills[s][l] {
-                    let dx = units[j].sub(&held[j]);
-                    net_cash = net_cash.add(&dx.mul(&leg.cash[w]));
-                }
-            }
-        }
-        if has_change {
-            changed_scopes.push((s, net_cash));
+        if scope.legs.iter().any(|leg| units[leg.column] != held[leg.column]) {
+            changed_scopes.push(s);
         }
     }
     if changed_scopes.len() > 1 {
-        let mut worst: Option<(usize, Q)> = None;
-        for (s, score) in changed_scopes {
-            if worst.as_ref().is_none_or(|(_, prev)| q_lt(&score, prev)) {
-                worst = Some((s, score));
+        let mut scored: Vec<(usize, Q)> = Vec::with_capacity(changed_scopes.len());
+        match dual_hint {
+            Some((prices, endpoint)) => {
+                for &s in &changed_scopes {
+                    let net = scope_net_witness_score(
+                        domain, s, units, held, witness, prices, endpoint, owned_rows,
+                    )?;
+                    scored.push((s, net));
+                }
+            }
+            None => {
+                let one = Q::one();
+                for &s in &changed_scopes {
+                    let lin_net = scope_net_witness_score(
+                        domain, s, units, held, witness, lin_prices, &one, owned_rows,
+                    )?;
+                    // Measure worst-case single-scope cash downside to rank winners by edge per
+                    // unit capital risk when binary-pruning an over-sized Kelly bundle.
+                    let mut downside = Q::zero();
+                    for leg in &domain.scopes[s].legs {
+                        let j = leg.column;
+                        if units[j] == held[j] {
+                            continue;
+                        }
+                        let dx = units[j].sub(&held[j]);
+                        let mut worst_leg = Q::zero();
+                        for c in &leg.cash {
+                            let flow = dx.mul(c);
+                            if q_lt(&flow, &worst_leg) {
+                                worst_leg = flow;
+                            }
+                        }
+                        if worst_leg.is_negative() {
+                            downside = downside.add(&worst_leg.neg());
+                        }
+                    }
+                    let rank = if lin_net.is_positive() && downside.is_positive() {
+                        q_div(&lin_net, &downside)?
+                    } else {
+                        lin_net
+                    };
+                    scored.push((s, rank));
+                }
             }
         }
-        if let Some((s_worst, _)) = worst {
-            for leg in &domain.scopes[s_worst].legs {
+        let has_pos = scored.iter().any(|(_, v)| v.is_positive());
+        let has_non_pos = scored.iter().any(|(_, v)| !v.is_positive());
+        let to_drop: Vec<usize> = if has_pos && has_non_pos {
+            scored
+                .iter()
+                .filter(|(_, v)| !v.is_positive())
+                .map(|&(s, _)| s)
+                .collect()
+        } else {
+            scored.sort_by(|a, b| crate::qmath::q_cmp(&a.1, &b.1).then(a.0.cmp(&b.0)));
+            // classified(measured_machine): single-scope pruning on <= 6 scopes preserves every winner while binary halving keeps larger bundles O(log n).
+            const SINGLE_STEP_PRUNE_LIMIT: usize = 6;
+            let drop_count = if scored.len() <= SINGLE_STEP_PRUNE_LIMIT {
+                1
+            } else {
+                // classified(wire_fact): binary scope halving drops ceil(n/2) lowest-ranked scopes per step so O(log n) steps reach the largest Kelly-certifiable subset.
+                scored.len().div_ceil(2)
+            };
+            scored.iter().take(drop_count).map(|&(s, _)| s).collect()
+        };
+        for s_drop in to_drop {
+            for leg in &domain.scopes[s_drop].legs {
                 units[leg.column] = held[leg.column].clone();
             }
-            return true;
         }
+        return Ok(true);
     }
     let flows = cash(domain, witness);
     let mut changed_cols = 0usize;
@@ -782,10 +906,10 @@ fn prune_blocking_scope_or_leg(
     if changed_cols > 1 {
         if let Some((j_worst, _)) = worst_col {
             units[j_worst] = held[j_worst].clone();
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 /// Shared exact kernel finalizer for any candidate direction achieving strictly positive
@@ -868,10 +992,8 @@ fn finalize_certified(
     )))
 }
 
-/// Witness-guided scope/leg pruning for multi-leg direction trials blocked by one or more
-/// Fréchet-artifact / losing legs: iteratively removes the worst-contributing scope/leg on the
-/// exact blocking witness world and re-certifies the surviving winning subset via
-/// `optimal_scaled_dual` + exact kernel `same_law_lower` / `endpoint_floor`.
+/// Witness-guided net-reduced-cost batch pruning and O(log N) Kelly scope halving for multi-leg
+/// direction trials blocked by Fréchet-artifact legs or over-sized 1-lot bundles.
 #[allow(clippy::too_many_arguments)]
 fn certify_pruned_subset(
     p: &FactoredProblem,
@@ -883,19 +1005,43 @@ fn certify_pruned_subset(
     domain: &FactoredDomain,
     held: &[Q],
     start_units: &[Q],
+    lin_prices: &[Q],
     held_low: &Q,
     held_high: &Q,
-    mut witness: FactoredPoint,
+    initial_blocking: Option<(FactoredPoint, Vec<Q>, Q)>,
     profile: bool,
     start: std::time::Instant,
 ) -> Result<Option<(WorstCase, Allocation)>> {
+    // classified(measured_machine): binary scope halving reaches 1 scope from 4096 in 12 steps while keeping pruning strictly sub-second.
+    const MAX_PRUNE_STEPS: usize = 12;
     let mut pruned = start_units.to_vec();
+    let owners = scope_row_owners(domain);
+    let mut owned_rows: Vec<Vec<usize>> = vec![Vec::new(); domain.scopes.len()];
+    for (r, owner) in owners.into_iter().enumerate() {
+        if let Some(s) = owner {
+            owned_rows[s].push(r);
+        }
+    }
     let precision = u32::try_from(terms)
         .map_err(|_| invalid("direction precision"))?
         .checked_mul(2)
         .ok_or_else(|| invalid("direction precision overflow"))?;
-    let zero_prices = vec![Q::zero(); domain.bounds.len()];
-    while prune_blocking_scope_or_leg(domain, &mut pruned, held, &witness) {
+    let (mut witness, mut blocking_dual) = match initial_blocking {
+        Some((w, rows, ep)) => (w, Some((rows, ep))),
+        None => (poorest(domain, &pruned), None),
+    };
+    for _ in 0..MAX_PRUNE_STEPS {
+        if !prune_blocking_scope_or_leg(
+            domain,
+            &mut pruned,
+            held,
+            &witness,
+            blocking_dual.as_ref().map(|(y, ep)| (y.as_slice(), ep)),
+            lin_prices,
+            &owned_rows,
+        )? {
+            break;
+        }
         check_deadline()?;
         if pruned == held {
             break;
@@ -903,6 +1049,7 @@ fn certify_pruned_subset(
         let (p_lo, p_hi) = wealth_range(domain, &pruned);
         if !p_lo.is_positive() {
             witness = poorest(domain, &pruned);
+            blocking_dual = None;
             continue;
         }
         let bound_lo = p_lo.min(held_low);
@@ -910,29 +1057,24 @@ fn certify_pruned_subset(
         let Some(rows) =
             optimal_scaled_dual(domain, &pruned, held, held_low, held_high, &bound_lo, &bound_hi)?
         else {
-            witness = match blocking_witness(
-                domain,
-                &pruned,
-                held,
-                &zero_prices,
-                &p_lo,
-                false,
-                terms,
-            )? {
-                Some(w) => w,
-                None => poorest(domain, &pruned),
-            };
+            witness = poorest(domain, &pruned);
+            blocking_dual = None;
             continue;
         };
-        let mut blocked = blocking_witness(domain, &pruned, held, &rows, held_low, false, terms)?;
+        let mut blocked: Option<(FactoredPoint, Q)> =
+            blocking_witness(domain, &pruned, held, &rows, held_low, false, terms)?
+                .map(|w| (w, held_low.clone()));
         if blocked.is_none() {
-            blocked = blocking_witness(domain, &pruned, held, &rows, held_high, true, terms)?;
+            blocked = blocking_witness(domain, &pruned, held, &rows, held_high, true, terms)?
+                .map(|w| (w, held_high.clone()));
         }
         if blocked.is_none() && q_lt(&p_lo, held_low) {
-            blocked = blocking_witness(domain, &pruned, held, &rows, &p_lo, false, terms)?;
+            blocked = blocking_witness(domain, &pruned, held, &rows, &p_lo, false, terms)?
+                .map(|w| (w, p_lo.clone()));
         }
-        if let Some(next_w) = blocked {
+        if let Some((next_w, ep)) = blocked {
             witness = next_w;
+            blocking_dual = Some((rows, ep));
             continue;
         }
         let mut grid = super::super::two_to(precision);
@@ -994,6 +1136,7 @@ fn certify_pruned_subset(
             }
         }
         witness = poorest(domain, &pruned);
+        blocking_dual = None;
     }
     Ok(None)
 }
@@ -1025,9 +1168,11 @@ pub(super) fn optimal_scaled_dual(
         return Ok(None);
     }
     let delta: Vec<Q> = units.iter().zip(held).map(|(u, h)| u.sub(h)).collect();
-    if delta.iter().all(Q::is_zero) {
+    let changed_cols = delta.iter().filter(|d| !d.is_zero()).count();
+    if changed_cols == 0 {
         return Ok(None);
     }
+    let single_changed = changed_cols == 1;
     let n_scopes = domain.scopes.len();
     let n_rows = domain.bounds.len();
     let mut row_scopes: Vec<Vec<usize>> = vec![Vec::new(); n_rows];
@@ -1101,19 +1246,33 @@ pub(super) fn optimal_scaled_dual(
             let mut cash = Vec::with_capacity(leg.cash.len());
             for c in &leg.cash {
                 let prod = c.mul(dx);
+                // For multi-leg bundles (`!single_changed`), simultaneous gains/losses can reach
+                // `[lo, hi]`, so exact concavity requires the unconditional `[lo, hi]` endpoint
+                // slopes `prod / hi` (wins) and `prod / lo` (losses) — matching `endpoint_floor`
+                // identically across all worlds. For a single changed leg (`single_changed`),
+                // wealth moves strictly along that leg so exact `log((h + prod)/h)` is valid and
+                // strictly tighter on high-upside binaries.
                 let val = if prod.is_positive() {
-                    let ratio = q_div(&h_hi.add(&prod), h_hi)?;
-                    match exact::logarithm::log_interval(&ratio, DUAL_LOG_TERMS) {
-                        Opt::Some { value } => floor_grid(&value.lower),
-                        Opt::None => floor_grid(&prod.mul(&inv_hi_down)),
-                    }
-                } else if prod.is_negative() {
-                    let after = h_lo.add(&prod);
-                    if after.is_positive() {
-                        let ratio = q_div(&after, h_lo)?;
+                    if single_changed {
+                        let ratio = q_div(&h_hi.add(&prod), h_hi)?;
                         match exact::logarithm::log_interval(&ratio, DUAL_LOG_TERMS) {
                             Opt::Some { value } => floor_grid(&value.lower),
-                            Opt::None => floor_grid(&prod.mul(&inv_lo_up)),
+                            Opt::None => floor_grid(&prod.mul(&inv_hi_down)),
+                        }
+                    } else {
+                        floor_grid(&prod.mul(&inv_hi_down))
+                    }
+                } else if prod.is_negative() {
+                    if single_changed {
+                        let after = h_lo.add(&prod);
+                        if after.is_positive() {
+                            let ratio = q_div(&after, h_lo)?;
+                            match exact::logarithm::log_interval(&ratio, DUAL_LOG_TERMS) {
+                                Opt::Some { value } => floor_grid(&value.lower),
+                                Opt::None => floor_grid(&prod.mul(&inv_lo_up)),
+                            }
+                        } else {
+                            floor_grid(&prod.mul(&inv_lo_up))
                         }
                     } else {
                         floor_grid(&prod.mul(&inv_lo_up))
@@ -1263,8 +1422,9 @@ fn certify(
     let (held_low, held_high) = wealth_range(domain, held);
     let mut scale = Q::one();
     let two = Q::from_u64(2);
-    let mut first_witness: Option<FactoredPoint> = None;
+    let mut last_blocking: Option<(FactoredPoint, Vec<Q>, Q)> = None;
     let mut pass_halvings = 0usize;
+    let mut rounded_halvings = 0usize;
     let mut tried_pruning = false;
     if let Some(resume) = proofs.checkpoint.lock().expect("trial state").clone() {
         trial_index = resume.index;
@@ -1398,25 +1558,28 @@ fn certify(
                     // as well as its refinements. Keep the same trial index
                     // and checkpoint when skipping that first separation.
                     let first = std::mem::take(&mut first_mesh);
-                    let mut blocked = None;
+                    let mut blocked: Option<(FactoredPoint, Q)> = None;
                     if first {
                         blocked = blocking_witness(
                             domain, &units, held, &dual.rows, &held_low, false, terms,
-                        )?;
+                        )?
+                        .map(|w| (w, held_low.clone()));
                         if blocked.is_none() {
                             blocked = blocking_witness(
                                 domain, &units, held, &dual.rows, &held_high, true, terms,
-                            )?;
+                            )?
+                            .map(|w| (w, held_high.clone()));
                         }
                         if blocked.is_none() && q_lt(&lo, &held_low) {
                             blocked = blocking_witness(
                                 domain, &units, held, &dual.rows, &lo, false, terms,
-                            )?;
+                            )?
+                            .map(|w| (w, lo.clone()));
                         }
                     }
-                    if let Some(pt) = blocked {
-                        if first_witness.is_none() && !rounded && scale == Q::one() {
-                            first_witness = Some(pt);
+                    if let Some((pt, ep)) = blocked {
+                        if !rounded && (use_endpoints || last_blocking.is_none()) {
+                            last_blocking = Some((pt, dual.rows.clone(), ep));
                         }
                         trial_index += 1;
                         if profile { eprintln!("direction_blocked trial={trial_index}"); }
@@ -1484,6 +1647,10 @@ fn certify(
         }
         // A second pass starts strictly below the initial scale.
         pass_halvings += 1;
+        if rounded {
+            rounded_halvings += 1;
+        }
+        let prev_units = units.clone();
         let mut entered_rounded = false;
         loop {
             scale = q_div(&scale, &two)?;
@@ -1505,33 +1672,43 @@ fn certify(
             scale = Q::one();
         }
         // Once `scale == 1` and `scale == 1/2` both fail (or 1-lot legs halve straight to `held`),
-        // prune any losing/Fréchet-artifact scope or leg identified by the blocking witness so
-        // surviving winning trades certify immediately without 64 futile halvings or Search hangs.
+        // prune any Fréchet-artifact scopes via net witness reduced cost (or binary-halve an
+        // over-sized 1-lot Kelly bundle) so surviving winning trades certify immediately without
+        // 50+ futile halvings or Search hangs.
         if !tried_pruning
             && (entered_rounded || (!rounded && pass_halvings > 1))
-            && proofs.units.iter().zip(held).filter(|(u, h)| u != h).count() > 1
+            && prev_units.iter().zip(held).filter(|(u, h)| u != h).count() > 1
         {
-            if let Some(witness) = first_witness.take() {
-                tried_pruning = true;
-                if let Some(certified) = certify_pruned_subset(
-                    p,
-                    hold,
-                    upper,
-                    terms,
-                    law,
-                    trial.as_ref(),
-                    domain,
-                    held,
-                    &proofs.units,
-                    &held_low,
-                    &held_high,
-                    witness,
-                    profile,
-                    start,
-                )? {
-                    return Ok(Some(certified));
-                }
+            tried_pruning = true;
+            let seed_units = if entered_rounded {
+                &proofs.units
+            } else {
+                &prev_units
+            };
+            if let Some(certified) = certify_pruned_subset(
+                p,
+                hold,
+                upper,
+                terms,
+                law,
+                trial.as_ref(),
+                domain,
+                held,
+                seed_units,
+                &proofs.multipliers,
+                &held_low,
+                &held_high,
+                last_blocking.take(),
+                profile,
+                start,
+            )? {
+                return Ok(Some(certified));
             }
+        }
+        // classified(measured_machine): cap residual rounded halvings after pruning so uncertifiable bundles do not burn 50+ trials.
+        const MAX_POST_PRUNE_ROUNDED: usize = 4;
+        if tried_pruning && rounded && rounded_halvings >= MAX_POST_PRUNE_ROUNDED {
+            break;
         }
         if can_resume {
             let mut checkpoint = proofs.checkpoint.lock().expect("trial state");
@@ -2104,5 +2281,208 @@ mod tests {
             .expect("incumbent succeeds")
             .expect("1-lot positive-growth leg must certify directly");
         assert!(alloc.units[0] == Q::one() && alloc.gain.is_positive());
+    }
+
+    #[test]
+    fn multi_leg_pure_cash_kelly_certifies_via_endpoint_slopes_and_prunes_poisoned_scopes() {
+        // Live-shaped PMUS scenario ($132 pure cash, 12 winning scopes + 12 negative-edge scopes
+        // whose raw downside (-$2) is SMALLER than the winners' downside (-$3), while total bundle
+        // EV is negative so raw-cash pruning would delete all 12 winners first, whereas net-witness
+        // pruning drops ONLY the 12 poisoned scopes and certifies all 12 winners via [lo, hi] slopes).
+        let p_win = crate::qmath::q_ratio_u64(68, 100).unwrap();
+        let p_bad = crate::qmath::q_ratio_u64(5, 100).unwrap();
+        let n_good = 12usize;
+        let n_bad = 12usize;
+        let total = n_good + n_bad;
+        let mut scopes = Vec::with_capacity(total);
+        let mut bounds = Vec::with_capacity(total);
+        let mut coeffs = Vec::new();
+        for i in 0..n_good {
+            // Winning scope: risks $3 to make +$3 with P(win) >= 0.68 (EV = +$1.08, raw loss -$3).
+            scopes.push(FactoredScope {
+                worlds: 2,
+                base: vec![Q::zero(), Q::zero()],
+                continuation: vec![Q::zero(), Q::zero()],
+                legs: vec![FactoredLeg {
+                    column: i,
+                    cash: vec![Q::from_u64(3).neg(), Q::from_u64(3)],
+                }],
+                terms: vec![FactoredTerm {
+                    row: i,
+                    world: 1,
+                    legs: vec![0],
+                    coefficient: Q::one(),
+                }],
+            });
+            bounds.push(p_win.clone());
+            coeffs.push(SparseCoefficient {
+                row: 0,
+                column: i,
+                value: Q::from_u64(3),
+            });
+        }
+        for k in 0..n_bad {
+            // Poisoned scope: smaller raw loss -$2 (< winners' -$3), bad odds P(win) >= 0.05 (EV = -$1.85).
+            let i = n_good + k;
+            scopes.push(FactoredScope {
+                worlds: 2,
+                base: vec![Q::zero(), Q::zero()],
+                continuation: vec![Q::zero(), Q::zero()],
+                legs: vec![FactoredLeg {
+                    column: i,
+                    cash: vec![Q::from_u64(2).neg(), Q::one()],
+                }],
+                terms: vec![FactoredTerm {
+                    row: i,
+                    world: 1,
+                    legs: vec![0],
+                    coefficient: Q::one(),
+                }],
+            });
+            bounds.push(p_bad.clone());
+            coeffs.push(SparseCoefficient {
+                row: 0,
+                column: i,
+                value: Q::from_u64(2),
+            });
+        }
+        coeffs.push(SparseCoefficient {
+            row: 0,
+            column: total,
+            value: Q::one(),
+        });
+        let domain = FactoredDomain {
+            free_wealth: Q::from_u64(132),
+            columns: total,
+            scopes,
+            bounds,
+            atoms: Vec::new(),
+        };
+        let p = FactoredProblem {
+            domain: domain.into(),
+            portfolio_a: SparseMatrix {
+                rows: 1,
+                columns: total + 1,
+                coefficients: coeffs,
+            }
+            .into(),
+            portfolio_b: vec![Q::from_u64(132)].into(),
+        };
+        let held = vec![Q::zero(); total];
+        let upper = vec![Q::one(); total];
+        let law = support::feasible(&p.domain).unwrap();
+        let trial = Direction {
+            units: vec![Q::one(); total],
+            multipliers: (0..total)
+                .map(|i| if i < n_good { Q::from_u64(6) } else { Q::from_u64(3) })
+                .collect(),
+            marginal: crate::qmath::q_ratio_u64(1, 1000).unwrap(),
+        };
+        let t0 = std::time::Instant::now();
+        let (_, alloc) = certify(&p, &held, &upper, 8, &law, trial)
+            .expect("certify succeeds")
+            .expect("net-witness pruning must certify all 12 winning scopes on pure cash");
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert!(alloc.gain.is_positive(), "certified bundle must have positive log growth");
+        for (i, u) in alloc.units.iter().enumerate().take(n_good) {
+            assert!(
+                u.is_positive(),
+                "winning scope {i} must survive pruning (raw-cash bug would have deleted it)"
+            );
+        }
+        for k in 0..n_bad {
+            assert!(
+                alloc.units[n_good + k].is_zero(),
+                "poisoned scope {} must be pruned to 0",
+                n_good + k
+            );
+        }
+        assert!(
+            elapsed_ms < 500,
+            "multi-leg net-witness pruning took {elapsed_ms} ms (expected < 500 ms)"
+        );
+    }
+
+    #[test]
+    fn small_bankroll_one_lot_bundle_binary_prunes_to_kelly_subset_instead_of_halving_to_zero() {
+        // Live-shaped Kalshi scenario ($20.49 bankroll, 45 1-lot winning bets risking $0.45 each =
+        // $20.25 total -> lo = $0.24, U/L > 180x, and integer quantity halving drops all 1-lot
+        // bets to 0). Binary scope pruning must certify a positive Kelly subset in < 500 ms.
+        let bankroll = crate::qmath::q_ratio_u64(2049, 100).unwrap();
+        let risk = crate::qmath::q_ratio_u64(45, 100).unwrap();
+        let win = crate::qmath::q_ratio_u64(55, 100).unwrap();
+        let p_win = crate::qmath::q_ratio_u64(75, 100).unwrap();
+        let n = 45usize;
+        let mut scopes = Vec::with_capacity(n);
+        let mut bounds = Vec::with_capacity(n);
+        let mut coeffs = Vec::new();
+        for i in 0..n {
+            scopes.push(FactoredScope {
+                worlds: 2,
+                base: vec![Q::zero(), Q::zero()],
+                continuation: vec![Q::zero(), Q::zero()],
+                legs: vec![FactoredLeg {
+                    column: i,
+                    cash: vec![risk.neg(), win.clone()],
+                }],
+                terms: vec![FactoredTerm {
+                    row: i,
+                    world: 1,
+                    legs: vec![0],
+                    coefficient: Q::one(),
+                }],
+            });
+            bounds.push(p_win.clone());
+            coeffs.push(SparseCoefficient {
+                row: 0,
+                column: i,
+                value: risk.clone(),
+            });
+        }
+        coeffs.push(SparseCoefficient {
+            row: 0,
+            column: n,
+            value: Q::one(),
+        });
+        let domain = FactoredDomain {
+            free_wealth: bankroll.clone(),
+            columns: n,
+            scopes,
+            bounds,
+            atoms: Vec::new(),
+        };
+        let p = FactoredProblem {
+            domain: domain.into(),
+            portfolio_a: SparseMatrix {
+                rows: 1,
+                columns: n + 1,
+                coefficients: coeffs,
+            }
+            .into(),
+            portfolio_b: vec![bankroll].into(),
+        };
+        let held = vec![Q::zero(); n];
+        let upper = vec![Q::one(); n];
+        let law = support::feasible(&p.domain).unwrap();
+        let trial = Direction {
+            units: vec![Q::one(); n],
+            multipliers: vec![Q::one(); n],
+            marginal: crate::qmath::q_ratio_u64(1, 1000).unwrap(),
+        };
+        let t0 = std::time::Instant::now();
+        let (_, alloc) = certify(&p, &held, &upper, 8, &law, trial)
+            .expect("certify succeeds")
+            .expect("binary scope pruning must certify a Kelly-sized subset of the 45 1-lot bets");
+        let elapsed_ms = t0.elapsed().as_millis();
+        let kept = alloc.units.iter().filter(|u| u.is_positive()).count();
+        assert!(alloc.gain.is_positive(), "certified subset must have positive log growth");
+        assert!(
+            kept >= 5 && kept < n,
+            "expected Kelly subset between 5 and 44 of 45 1-lot bets, got {kept}"
+        );
+        assert!(
+            elapsed_ms < 500,
+            "Kalshi 45-scope 1-lot binary pruning took {elapsed_ms} ms (expected < 500 ms)"
+        );
     }
 }
