@@ -169,19 +169,46 @@ pub fn reported_summary_text(
     parts.join("; ")
 }
 
-/// Whether an event carries live observable market activity (book, print, or RFQ) that gives an
-/// `Agreement` non-zero physical state for cross-claim recall. Unquoted/untraded zero-state
-/// declarations (e.g. 400k+ unquoted parlay combinations) stay deferred until they receive live
-/// market activity or are explicitly observed (`only.is_some()` / tick-zero query).
+/// Whether an event carries live executable market activity (a non-empty book snapshot, non-empty
+/// book updates, or a trade print) that gives an `Agreement` non-zero physical state for
+/// cross-claim recall. Unquoted/untraded zero-state declarations, empty book snapshots, and
+/// one-shot unquoted RFQ flashes (e.g. 400k+ unquoted parlay combinations) still update physical
+/// `Track` state and state memory, and still code on demand when explicitly queried
+/// (`only.is_some()` / tick-zero / declared leg), without triggering bulk DeBERTa coding.
 #[inline]
 fn event_carries_market_activity(event: &Event) -> bool {
-    matches!(
-        event,
-        Event::BookSnapshot { .. }
-            | Event::BookUpdates { .. }
-            | Event::TradePrint { .. }
-            | Event::RfqSignal { .. }
-    )
+    match event {
+        Event::BookSnapshot { bids, asks, .. } => !bids.is_empty() || !asks.is_empty(),
+        Event::BookUpdates { updates, .. } => !updates.is_empty(),
+        Event::TradePrint { .. } => true,
+        Event::RfqSignal { .. }
+        | Event::ListingDeclared { .. }
+        | Event::AgreementTerms { .. }
+        | Event::AccountTerms { .. }
+        | Event::AccountLifecycle { .. }
+        | Event::VenueTermDeclared(_)
+        | Event::LifecycleSignal { .. }
+        | Event::Determination { .. }
+        | Event::SettlementFinalized { .. }
+        | Event::StreamTick { .. }
+        | Event::OfficialRelease { .. }
+        | Event::ClockReading { .. }
+        | Event::BalanceAttested { .. }
+        | Event::CashPosting { .. }
+        | Event::PositionEvidence { .. }
+        | Event::PositionAttested { .. }
+        | Event::WordStated { .. }
+        | Event::OrderSubmitted { .. }
+        | Event::OrderDispatched { .. }
+        | Event::ForecastIssued { .. }
+        | Event::Fill { .. }
+        | Event::OrderState { .. }
+        | Event::SourceServed { .. }
+        | Event::AccountSourceServed { .. }
+        | Event::AccountEvidence { .. }
+        | Event::SourceUnavailable { .. }
+        | Event::Maintenance { .. } => false,
+    }
 }
 
 /// One tracked subject, at the row the memory knows it by: rows are in the order subjects were

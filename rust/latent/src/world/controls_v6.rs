@@ -332,6 +332,59 @@ fn control_3_step0_isotropic_whitened_recall_retrieves_cfb_and_coinbase_for_kxbt
         },
     );
     cut += 1;
+    // Also add an unquoted live MVE parlay distractor receiving an empty BookSnapshot + RfqSignal
+    // (proving neither empty books nor unquoted RFQ flashes trigger bulk DeBERTa coding).
+    let unquoted_rfq_parlay = Agreement::of(Scoped::of(b"kalshi market", b"KXMVECROSS-EMPTY-RFQ"));
+    step_event(
+        &mut folded,
+        &mut history,
+        cut,
+        4_650_000_000,
+        Event::ListingDeclared {
+            listing: unquoted_rfq_parlay.clone(),
+            constituting_source: kalshi_src.clone(),
+            params: vec![inline_param(
+                &kalshi_src,
+                b"title",
+                "Multi-leg unquoted sports parlay combination with zero resting liquidity",
+            )],
+            legs: Vec::new(),
+        },
+    );
+    cut += 1;
+    step_event(
+        &mut folded,
+        &mut history,
+        cut,
+        4_660_000_000,
+        Event::BookSnapshot {
+            origin: "kalshi".into(),
+            stream_id: 9,
+            listing: unquoted_rfq_parlay.clone(),
+            extent: BookExtent::Top,
+            bids: Vec::new(),
+            asks: Vec::new(),
+            sequence: Some(1),
+        },
+    );
+    cut += 1;
+    step_event(
+        &mut folded,
+        &mut history,
+        cut,
+        4_670_000_000,
+        Event::RfqSignal {
+            origin: "kalshi".into(),
+            listing: unquoted_rfq_parlay,
+            rfq_id: "rfq-mve-1".into(),
+            action: view::RfqAction::Created,
+            side: None,
+            qty: None,
+            price: None,
+            details: None,
+        },
+    );
+    cut += 1;
     let cfb_party = Party::of(Scoped::of(b"party", b"cfbenchmarks"));
     let brti_qty = Quantity::of(Scoped::of(b"index", b"BRTI"));
     step_event(

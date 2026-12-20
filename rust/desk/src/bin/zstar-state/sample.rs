@@ -21,8 +21,9 @@
 //! Two clocks never tick at one cut: the later one waits for the next transition, so no listing
 //! is asked twice at one cut. Ticks a transition passes over, where the tape is quiet, are counted.
 use exact::name::Agreement;
+use exact::schema::{Param, ParamValue};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use view::{scoped_key, Event, Key, Op, Transition};
 
 // classified(wire_fact): nanoseconds in an hour, the unit budgets are stated per
@@ -114,11 +115,12 @@ struct Books {
     counted: Option<u64>,
 }
 impl Books {
-    fn upsert(&mut self, key: Key, standing: Standing) {
+    fn upsert(&mut self, key: Key, standing: Standing, non_empty: bool) {
         match self.at.get(&key) {
             Some(&place) => {
                 let held = &self.standing[place];
-                let book_recovered = !held.admitted
+                let book_recovered = non_empty
+                    && !held.admitted
                     && held
                         .excluded
                         .as_ref()
@@ -223,7 +225,11 @@ pub(super) struct Sampler {
     /// whose tick falls at or after that transition.
     laid: bool,
     books: BTreeMap<String, Books>,
-    /// Monotonic epoch bumped whenever `VenueTermDeclared` or parent `AgreementTerms` arrives,
+    /// Parent -> direct child agreement links observed from `ListingDeclared` / `AgreementTerms`
+    /// `ParamValue::Agreement` references, so `AgreementTerms` invalidates only the targeted
+    /// agreement and its actual descendants instead of forcing a full-universe recount every 8 s.
+    children_of: BTreeMap<Key, BTreeSet<Key>>,
+    /// Monotonic epoch bumped ONLY on `VenueTermDeclared` (venue-wide fee/spec/denomination rules),
     /// invalidating cached `admit` verdicts in O(1) without rescanning unchanged books every 8 s.
     terms_epoch: u64,
     /// Tape between two counts of an origin's books a request labels.
@@ -281,6 +287,7 @@ impl Sampler {
             run: 0,
             laid: false,
             books: BTreeMap::new(),
+            children_of: BTreeMap::new(),
             terms_epoch: 1,
             recount: RECOUNT_NS,
             census: Census::default(),
@@ -318,6 +325,47 @@ impl Sampler {
             None
         }
     }
+    fn record_parents(&mut self, child: &Key, params: &[Param]) {
+        for param in params {
+            if let ParamValue::Agreement { agreement } = &param.value {
+                let parent = scoped_key(agreement.id());
+                if parent != *child {
+                    self.children_of
+                        .entry(parent)
+                        .or_default()
+                        .insert(child.clone());
+                }
+            }
+        }
+    }
+
+    fn mark_tree_dirty(&mut self, root: &Key) {
+        for books in self.books.values_mut() {
+            books.mark_dirty(root);
+        }
+        let Some(direct) = self.children_of.get(root) else {
+            return;
+        };
+        let mut visited = BTreeSet::new();
+        visited.insert(root.clone());
+        let mut stack: Vec<Key> = direct.iter().cloned().collect();
+        while let Some(node) = stack.pop() {
+            if !visited.insert(node.clone()) {
+                continue;
+            }
+            for books in self.books.values_mut() {
+                books.mark_dirty(&node);
+            }
+            if let Some(children) = self.children_of.get(&node) {
+                for child in children {
+                    if !visited.contains(child) {
+                        stack.push(child.clone());
+                    }
+                }
+            }
+        }
+    }
+
     /// Track standing books, retirements, and admissibility invalidation signals WITHOUT firing
     /// ticks or running `admit` recounts (used during warmup prior to `--start-wall-ns` so
     /// 60,000-book `resolve_venue_terms` recounts never burn CPU when no rows are emitted).
@@ -347,14 +395,11 @@ impl Sampler {
                     origin,
                     listing,
                     stream_id,
-                    ..
-                }
-                | Event::BookUpdates {
-                    origin,
-                    listing,
-                    stream_id,
+                    bids,
+                    asks,
                     ..
                 } => {
+                    let non_empty = !bids.is_empty() || !asks.is_empty();
                     self.books.entry(origin.clone()).or_default().upsert(
                         scoped_key(listing.id()),
                         Standing {
@@ -366,6 +411,29 @@ impl Sampler {
                             dirty: true,
                             checked_epoch: 0,
                         },
+                        non_empty,
+                    );
+                }
+                Event::BookUpdates {
+                    origin,
+                    listing,
+                    stream_id,
+                    updates,
+                    ..
+                } => {
+                    let non_empty = !updates.is_empty();
+                    self.books.entry(origin.clone()).or_default().upsert(
+                        scoped_key(listing.id()),
+                        Standing {
+                            listing: listing.clone(),
+                            stream: *stream_id,
+                            changed: now,
+                            excluded: None,
+                            admitted: false,
+                            dirty: true,
+                            checked_epoch: 0,
+                        },
+                        non_empty,
                     );
                 }
                 Event::Determination { listing, .. } | Event::SettlementFinalized { listing } => {
@@ -374,8 +442,16 @@ impl Sampler {
                         books.remove(&key);
                     }
                 }
-                Event::ListingDeclared { listing, .. }
-                | Event::LifecycleSignal {
+                Event::ListingDeclared {
+                    listing, params, ..
+                } => {
+                    let key = scoped_key(listing.id());
+                    self.record_parents(&key, params);
+                    for books in self.books.values_mut() {
+                        books.mark_dirty(&key);
+                    }
+                }
+                Event::LifecycleSignal {
                     target: listing, ..
                 } => {
                     let key = scoped_key(listing.id());
@@ -383,7 +459,12 @@ impl Sampler {
                         books.mark_dirty(&key);
                     }
                 }
-                Event::VenueTermDeclared(_) | Event::AgreementTerms { .. } => {
+                Event::AgreementTerms { agreement, params } => {
+                    let key = scoped_key(agreement.id());
+                    self.record_parents(&key, params);
+                    self.mark_tree_dirty(&key);
+                }
+                Event::VenueTermDeclared(_) => {
                     self.terms_epoch += 1;
                 }
                 Event::TradePrint { .. }
@@ -621,6 +702,7 @@ mod tests {
                     dirty: true,
                     checked_epoch: 0,
                 },
+                true,
             );
         }
     }
@@ -781,5 +863,97 @@ mod tests {
         assert!((398..=400).contains(&first), "{first}");
         assert!((5..=7).contains(&ticks[&60_000]), "{:?}", ticks);
         assert_eq!(at_once, ticks.values().sum::<u64>());
+    }
+
+    /// `AgreementTerms` for an unrelated agreement must not force a global recount of standing
+    /// books, while `AgreementTerms` on a declared parent agreement must dirty its descendant
+    /// listing so it joins the frame on the next recount.
+    #[test]
+    fn agreement_terms_dirtied_only_targeted_listing_and_descendants_not_all_books() {
+        use exact::name::{Quantity, Scoped, Source};
+
+        let horizon = 1_000u64;
+        let budget = u64::try_from(HOUR_NS / u128::from(horizon / 4)).unwrap();
+        let mut sampler = Sampler::new([7; 32], &[horizon], budget, 4, 1).unwrap();
+        sampler.recount = 1_000;
+        sampler.interrupt(0);
+        three_books(&mut sampler);
+
+        let parent = Agreement::of(Scoped::of(b"kalshi", b"PARENT-SERIES"));
+        let unrelated = Agreement::of(Scoped::of(b"kalshi", b"UNRELATED-MKT"));
+
+        // Link B -> PARENT-SERIES on initial declaration at step 0, then advance through first tick.
+        let mut t0 = at(0);
+        t0.ops.push(Op::Apply {
+            event: Event::ListingDeclared {
+                listing: Agreement::of(Scoped::of(b"kalshi", b"B")),
+                constituting_source: Source::of(Scoped::of(b"kalshi", b"catalog")),
+                params: vec![Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"series")),
+                    value: ParamValue::Agreement {
+                        agreement: parent.clone(),
+                    },
+                }],
+                legs: Vec::new(),
+            },
+            sequenced: false,
+            sending_wall_ns: None,
+        });
+        let mut admit = |_: &str, l: &Agreement| -> Result<(), String> {
+            if l.id().code() == b"B" {
+                Err("missing_listing_terms".into())
+            } else {
+                Ok(())
+            }
+        };
+        let _ = sampler.step(&t0, &mut admit).unwrap();
+        for step in 1..10u64 {
+            let _ = sampler.step(&at(step), &mut admit).unwrap();
+        }
+        assert_eq!(sampler.census.counts, 1);
+        assert_eq!(sampler.census.counted, 3, "initial count checks all 3 books");
+
+        // Advance past recount interval (1000 ns = 20 steps) with unrelated AgreementTerms:
+        // counts increments, but zero books are re-evaluated.
+        let mut t_unrelated = at(15);
+        t_unrelated.ops.push(Op::Apply {
+            event: Event::AgreementTerms {
+                agreement: unrelated,
+                params: Vec::new(),
+            },
+            sequenced: false,
+            sending_wall_ns: None,
+        });
+        let _ = sampler.step(&t_unrelated, &mut admit).unwrap();
+        for step in 16..45u64 {
+            let _ = sampler.step(&at(step), &mut admit).unwrap();
+        }
+        assert!(sampler.census.counts >= 2);
+        assert_eq!(
+            sampler.census.counted, 3,
+            "unrelated AgreementTerms must not invalidate standing books"
+        );
+
+        // Now deliver AgreementTerms on PARENT-SERIES: ONLY descendant B is dirtied (+1).
+        let mut t_parent = at(45);
+        t_parent.ops.push(Op::Apply {
+            event: Event::AgreementTerms {
+                agreement: parent,
+                params: Vec::new(),
+            },
+            sequenced: false,
+            sending_wall_ns: None,
+        });
+        let mut admit_after = |_: &str, _: &Agreement| -> Result<(), String> { Ok(()) };
+        let _ = sampler.step(&t_parent, &mut admit_after).unwrap();
+        for step in 46..85u64 {
+            let _ = sampler.step(&at(step), &mut admit_after).unwrap();
+        }
+        assert_eq!(
+            sampler.census.counted, 4,
+            "parent AgreementTerms must dirty only its descendant B, not A or C"
+        );
+        let excluded = &sampler.census.excluded["kalshi"]["missing_listing_terms"];
+        assert_eq!((excluded.books, excluded.admitted_later), (1, 1));
     }
 }
