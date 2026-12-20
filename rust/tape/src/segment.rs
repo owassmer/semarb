@@ -425,13 +425,7 @@ impl SegmentReader {
                     let body_end = self.plain_pos + frame_len;
                     let body = self.plain[body_start..body_end].to_vec();
                     self.plain_pos = body_end;
-                    if self.plain_pos == self.plain.len() {
-                        self.plain.clear();
-                        self.plain_pos = 0;
-                    } else if self.plain_pos >= 64 * 1024 {
-                        self.plain.drain(..self.plain_pos);
-                        self.plain_pos = 0;
-                    }
+                    self.compact_plain();
                     return Ok(Some(body));
                 }
             }
@@ -512,6 +506,23 @@ impl SegmentReader {
     }
 }
 
+// classified(measured_machine): minimum consumed prefix before amortizing sliding-window compaction
+const PLAIN_COMPACT_MIN_BYTES: usize = 64 * 1024;
+
+impl SegmentReader {
+    fn compact_plain(&mut self) {
+        if self.plain_pos == self.plain.len() {
+            self.plain.clear();
+            self.plain_pos = 0;
+        } else if self.plain_pos >= PLAIN_COMPACT_MIN_BYTES
+            && self.plain_pos >= self.plain.len() - self.plain_pos
+        {
+            self.plain.drain(..self.plain_pos);
+            self.plain_pos = 0;
+        }
+    }
+}
+
 struct PlainReader<'a> {
     inner: &'a mut SegmentReader,
 }
@@ -529,13 +540,7 @@ impl Read for PlainReader<'_> {
                     &self.inner.plain[self.inner.plain_pos..self.inner.plain_pos + take],
                 );
                 self.inner.plain_pos += take;
-                if self.inner.plain_pos == self.inner.plain.len() {
-                    self.inner.plain.clear();
-                    self.inner.plain_pos = 0;
-                } else if self.inner.plain_pos >= 64 * 1024 {
-                    self.inner.plain.drain(..self.inner.plain_pos);
-                    self.inner.plain_pos = 0;
-                }
+                self.inner.compact_plain();
                 return Ok(take);
             }
             if !self.inner.pump()? {
@@ -1050,4 +1055,52 @@ where
         had_torn_tail: true,
         removed_empty: false,
     })
+}
+
+#[cfg(test)]
+mod plain_reader_tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn plain_reader_amortizes_sliding_window_compaction_on_multi_mb_frame() {
+        // Live-shaped 16 MiB decompressed columnar frame read in small chunks (like
+        // `decode_columnar_block` reading 4-byte length prefixes): draining every 64 KiB
+        // moved ~2 GiB quadratically (`34.5%` CPU on live `probe-2` `session`); amortized
+        // `plain_pos >= avail` compaction moves each byte at most once and finishes in < 50 ms.
+        let total = 16 * 1024 * 1024usize;
+        let tmp = std::env::temp_dir().join(format!(
+            "sa-plain-reader-test-{}.zst",
+            std::process::id()
+        ));
+        {
+            let w = SegmentWriter::create(&tmp).expect("create empty segment");
+            w.finish().expect("finish empty segment");
+        }
+        let mut reader = SegmentReader::open(&tmp).expect("open segment");
+        let _ = fs::remove_file(&tmp);
+        reader.plain = (0..total).map(|i| u8::try_from(i & 0xFF).expect("byte")).collect();
+        reader.plain_pos = 0;
+
+        let started = std::time::Instant::now();
+        let mut pr = PlainReader { inner: &mut reader };
+        let mut buf = [0u8; 64];
+        let mut read_total = 0usize;
+        loop {
+            let n = pr.read(&mut buf).expect("read chunk");
+            if n == 0 {
+                break;
+            }
+            for (k, &b) in buf[..n].iter().enumerate() {
+                assert_eq!(b, u8::try_from((read_total + k) & 0xFF).expect("byte"));
+            }
+            read_total += n;
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(read_total, total);
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "16 MiB PlainReader scan took {elapsed:?} (expected < 500ms with amortized compaction)"
+        );
+    }
 }
