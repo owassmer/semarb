@@ -204,7 +204,7 @@ impl Read {
             Some((events, duration_ns)) => uncond.max(lambda_upper_bound(events, duration_ns)),
             None => uncond,
         };
-        Some((depth_floor(rate, extra_ns) / ADVERSE_HAIR).clamp(0.0, 1.0))
+        Some(depth_floor(rate, extra_ns).clamp(0.0, 1.0))
     }
 }
 
@@ -318,12 +318,14 @@ pub(super) fn lambda_upper_bound(events: u64, duration_ns: u64) -> f64 {
 
 /// (2-u)/(2+u) <= exp(-u) over 0..2. Subdivide once at a fixed scale,
 /// then square back. This keeps the approximation monotone across scales.
+/// Returns the unconditional survival lower bound `<= exp(-rate * latency)`;
+/// adverse-selection margin [`ADVERSE_HAIR`] is applied once in [`floors_grid`].
 fn depth_floor(rate: f64, latency_ns: u64) -> f64 {
     if !rate.is_finite() || rate < 0.0 {
         return 0.0;
     }
     if rate == 0.0 || latency_ns == 0 {
-        return ADVERSE_HAIR;
+        return 1.0;
     }
     let x = rate * (u64_to_f64(latency_ns) / NS_PER_SEC);
     let u = x / f64::from(1_u32 << HALVINGS);
@@ -336,7 +338,7 @@ fn depth_floor(rate: f64, latency_ns: u64) -> f64 {
     for _ in 0..HALVINGS {
         y *= y;
     }
-    y * ROUNDING_MARGIN * ADVERSE_HAIR
+    y * ROUNDING_MARGIN
 }
 
 #[cfg(test)]
@@ -356,16 +358,14 @@ mod tests {
     }
 
     #[test]
-    fn depth_floor_respects_haircut_and_exact_exp_lower_bound() {
+    fn depth_floor_respects_exact_exp_lower_bound_and_applies_adverse_hair_once() {
         let d = Q::from_u64(20);
         let q = Q::from_u64(10);
 
         let zero_lambda = floor(&d, &q, 0.0, 50_000_000);
         let zero_latency = floor(&d, &q, 10.0, 0);
-        assert!(zero_lambda.is_positive());
+        assert!(zero_lambda == Q::one());
         assert!(zero_lambda == zero_latency);
-        assert!(q_f64(&zero_lambda) <= ADVERSE_HAIR);
-        assert!(zero_lambda.compare(&Q::one()) != Cmp::Greater);
 
         for &(lambda, latency_ns) in &[
             (0.01, 1_000_000u64),
@@ -377,19 +377,61 @@ mod tests {
             (100.0, 100_000_000),
         ] {
             let x = lambda * (u64_to_f64(latency_ns) / NS_PER_SEC);
-            let exact = ADVERSE_HAIR * (-x).exp();
+            let exact = (-x).exp();
             let floor = floor(&d, &q, lambda, latency_ns);
             let floor_f = q_f64(&floor);
             assert!(
                 floor_f <= exact,
                 "floor {floor_f} exceeded {exact} at x={x}"
             );
-            assert!(floor_f <= ADVERSE_HAIR && floor.compare(&Q::one()) != Cmp::Greater);
+            assert!(floor.compare(&Q::one()) != Cmp::Greater);
             assert!(
                 exact - floor_f < 1.0e-5,
                 "floor {floor_f} too loose vs {exact} at x={x}"
             );
         }
+
+        // Verify ADVERSE_HAIR applies strictly once (never squared) on winning contact and
+        // `delay_survival` never exceeds `exp(-lambda_upper * extra_ns)`.
+        let ladder: Ladder = Arc::from(vec![BookLevel {
+            price: Q::one(),
+            qty: d.clone(),
+        }]);
+        let observed = 1_000_000_000_000u64;
+        let read = Read::of(
+            Some((ladder.clone(), ladder)),
+            Some((10, 60_000_000_000)),
+            None,
+            Some(observed),
+            Some(25_000_000),
+            observed + 225_000_000,
+        );
+        let rate = lambda_upper_bound(10, 60_000_000_000);
+        let total_latency = 250_000_000u64;
+        let exact_marginal = (-rate * (u64_to_f64(total_latency) / NS_PER_SEC)).exp();
+        for extra_ns in [1_000_000u64, 15_000_000, 100_000_000, 500_000_000] {
+            let surv = read.delay_survival(extra_ns).expect("delay survival");
+            let exact_extra = (-rate * (u64_to_f64(extra_ns) / NS_PER_SEC)).exp();
+            assert!(
+                surv <= exact_extra,
+                "delay_survival {surv} overstated exact exp(-lambda*extra)={exact_extra} at extra_ns={extra_ns}"
+            );
+            assert!(exact_extra - surv < 1.0e-5);
+        }
+        let (lower, favorable, adverse) = Pricing::new(read)
+            .bounds(true, &Q::one(), &q, true)
+            .expect("cold IOC bounds");
+        let lower_f = q_f64(&lower);
+        let fav_f = q_f64(&favorable);
+        let adv_f = q_f64(&adverse);
+        assert!(lower_f <= exact_marginal && exact_marginal - lower_f < 1.0e-4);
+        assert!(fav_f <= exact_marginal * ADVERSE_HAIR);
+        assert!(
+            fav_f > exact_marginal * ADVERSE_HAIR * ADVERSE_HAIR + 0.01,
+            "favorable floor {fav_f} must apply ADVERSE_HAIR once, not squared ({})",
+            exact_marginal * ADVERSE_HAIR * ADVERSE_HAIR
+        );
+        assert!(fav_f < lower_f && lower_f < adv_f && adv_f <= 1.0);
 
         assert!(floor(&Q::from_u64(9), &q, 1.0, 1_000_000).is_zero());
         assert!(floor(&d, &Q::zero(), 1.0, 1_000_000).is_zero());
