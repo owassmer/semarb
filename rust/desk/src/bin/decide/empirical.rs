@@ -290,25 +290,46 @@ impl DecisionGuard<'_> {
         monotonic_ns: u64,
         live_cells: Option<market::LiveCellsRead>,
     ) -> Result<CapturedBoundary, String> {
+        let profile = std::env::var_os("SEMARB_DESK_PROFILE").is_some();
+        let t0 = profile.then(std::time::Instant::now);
         let core = self.core_mut();
         let routes = core.prediction.round_trips();
         let obs_digest = core.prediction.obs.digest();
         let fills_digest = core.prediction.fills.digest();
         let rewards_digest = core.prediction.rewards.digest();
+        let t_digests = t0.map(|s| s.elapsed().as_secs_f64());
         let read = core
             .feed
             .seal_read(cut, &obs_digest, wall_ns, monotonic_ns, live_cells)?;
+        let t_seal = t0.map(|s| s.elapsed().as_secs_f64());
         let fills_snapshot = core
             .prediction
             .fills
             .boundary_snapshot(core.last_fills_snapshot.as_ref());
         core.last_fills_snapshot = Some(fills_snapshot.clone());
+        let t_fills = t0.map(|s| s.elapsed().as_secs_f64());
         let obs = core.prediction.obs.pricing_snapshot();
+        let t_obs = t0.map(|s| s.elapsed().as_secs_f64());
         let rewards = core.prediction.rewards.counts();
+        let t_rewards = t0.map(|s| s.elapsed().as_secs_f64());
         let fills_kinds = Arc::clone(core.prediction.fills.kinds());
         let rewards_kinds = Arc::clone(core.prediction.rewards.kinds());
         let market_cursor = core.prediction.market_cursor();
         let epoch = core.epoch;
+        if profile {
+            eprintln!(
+                "boundary_stage {}",
+                serde_json::json!({
+                    "cut": cut,
+                    "digests_s": t_digests,
+                    "seal_s": t_seal.zip(t_digests).map(|(b, a)| b - a),
+                    "fills_s": t_fills.zip(t_seal).map(|(b, a)| b - a),
+                    "obs_s": t_obs.zip(t_fills).map(|(b, a)| b - a),
+                    "rewards_s": t_rewards.zip(t_obs).map(|(b, a)| b - a),
+                    "total_s": t_rewards,
+                })
+            );
+        }
         Ok(CapturedBoundary {
             epoch,
             read,

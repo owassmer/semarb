@@ -5666,7 +5666,10 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             emp_guard.sync_non_integer_series(follower.market_mut());
             let emp_witnesses = emp_guard.slot_witnesses();
             let ahead = live_cells.witnesses_ahead_of(&emp_witnesses);
+            let ahead_len = ahead.len();
+            let t_witnesses = profile.then(|| refreshing.elapsed().as_secs_f64());
             let live_read = market::commit_live_cells(&ahead);
+            let t_commit = profile.then(|| refreshing.elapsed().as_secs_f64());
             let observed = tape::clock::now();
             // A failed or unfunded read cannot rearm a spent timer. Only
             // deadlines computed for the new menu describe future work.
@@ -5696,10 +5699,14 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     "cut": cut,
                     "pause_s": t_paused,
                     "sync_s": t_synced.zip(t_paused).map(|(b, a)| b - a),
+                    "witnesses_s": t_witnesses.zip(t_synced).map(|(b, a)| b - a),
+                    "commit_s": t_commit.zip(t_witnesses).map(|(b, a)| b - a),
+                    "capture_s": t_boundary.zip(t_commit).map(|(b, a)| b - a),
                     "boundary_s": t_boundary.zip(t_synced).map(|(b, a)| b - a),
                     "observe_s": t_observe.zip(t_boundary).map(|(b, a)| b - a),
                     "snapshot_s": t_observe.map(|a| refresh.as_secs_f64() - a),
                     "total_s": refresh.as_secs_f64(),
+                    "ahead_len": ahead_len,
                     "changed_slots": changed.len(),
                 }));
             }

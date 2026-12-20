@@ -51,7 +51,6 @@ use exact::{
     num::{Cmp, Int, Mag, PosMag, PosQ, Sign, Q},
     schema::{BookLevel, Param, ParamValue, Side},
 };
-use intake::order_wire::format_ratio;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -1457,17 +1456,224 @@ mod candidates;
 mod pricing;
 pub use candidates::RewardIndex;
 
+// classified(wire_fact): 8 bits per byte in SHA-256 256-bit digest
+const TRIE_BITS_PER_BYTE: usize = 8;
+// classified(wire_fact): most-significant bit mask 0x80 within one byte
+const TRIE_MSB_MASK: u8 = 128;
+
+fn trie_divergence(a: &[u8; 32], b: &[u8; 32]) -> usize {
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        if x != y {
+            return i * TRIE_BITS_PER_BYTE
+                + usize::try_from((x ^ y).leading_zeros()).expect("leading zeros fit usize");
+        }
+    }
+    a.len() * TRIE_BITS_PER_BYTE
+}
+
+fn trie_side(key: &[u8; 32], bit: usize) -> usize {
+    usize::from(key[bit / TRIE_BITS_PER_BYTE] & (TRIE_MSB_MASK >> (bit % TRIE_BITS_PER_BYTE)) != 0)
+}
+
+#[derive(Clone)]
+struct ProgramTrieNode {
+    first: [u8; 32],
+    root: [u8; 32],
+    children: Option<(usize, [std::sync::Arc<Self>; 2])>,
+}
+
+impl ProgramTrieNode {
+    fn leaf(first: [u8; 32], value: [u8; 32]) -> Self {
+        let mut h = crate::markout::Sha256::new();
+        h.update(b"semarb:reward-program-leaf:v1");
+        h.update(first);
+        h.update(value);
+        Self {
+            first,
+            root: h.finalize(),
+            children: None,
+        }
+    }
+
+    fn fork_hash(bit: usize, children: &[std::sync::Arc<Self>; 2]) -> [u8; 32] {
+        let mut h = crate::markout::Sha256::new();
+        h.update(b"semarb:reward-program-fork:v1");
+        let bit_u64 = u64::try_from(bit).expect("trie bit fits u64");
+        h.update(bit_u64.to_le_bytes());
+        h.update(children[0].root);
+        h.update(children[1].root);
+        h.finalize()
+    }
+
+    /// Persistent CoW path-copying update in O(log N) (~19 SHA-256 hashes at 540k programs).
+    /// Returns `true` iff this entire subtree became empty.
+    fn edit(node: &mut std::sync::Arc<Self>, key: [u8; 32], value: Option<[u8; 32]>) -> bool {
+        let common = trie_divergence(&key, &node.first);
+        if let Some((bit, _)) = &node.children {
+            if *bit <= common {
+                let bit = *bit;
+                let index = trie_side(&key, bit);
+                let me = std::sync::Arc::make_mut(node);
+                let (_, children) = me.children.as_mut().expect("fork children");
+                if Self::edit(&mut children[index], key, value) {
+                    let (_, old) = me.children.take().expect("edited fork");
+                    let [left, right] = old;
+                    *node = if index == 0 { right } else { left };
+                } else {
+                    me.first = children[0].first;
+                    me.root = Self::fork_hash(bit, children);
+                }
+                return false;
+            }
+        }
+        if node.first == key {
+            let Some(v) = value else {
+                return true;
+            };
+            *node = std::sync::Arc::new(Self::leaf(key, v));
+            return false;
+        }
+        let Some(v) = value else {
+            return false;
+        };
+        let previous = std::sync::Arc::clone(node);
+        let leaf = std::sync::Arc::new(Self::leaf(key, v));
+        let pair = if key < previous.first {
+            [leaf, previous]
+        } else {
+            [previous, leaf]
+        };
+        let first = pair[0].first;
+        let root = Self::fork_hash(common, &pair);
+        *node = std::sync::Arc::new(Self {
+            first,
+            root,
+            children: Some((common, pair)),
+        });
+        false
+    }
+}
+
+/// Persistent order-independent compressed binary SHA-256 radix trie over declared reward programs.
+/// Cloning in `Rewards::counts()` is O(1) (`Arc::clone`); updating one program in `Rewards::state()`
+/// copies and rehashes only the O(log N) root-to-leaf path instead of scanning 540k programs.
+#[derive(Clone, Default)]
+struct ProgramCommitment(Option<std::sync::Arc<ProgramTrieNode>>);
+
+impl ProgramCommitment {
+    fn root(&self) -> [u8; 32] {
+        match &self.0 {
+            Some(node) => node.root,
+            None => {
+                let mut h = crate::markout::Sha256::new();
+                h.update(b"semarb:reward-program-empty:v1");
+                h.finalize()
+            }
+        }
+    }
+
+    fn set(&mut self, key: [u8; 32], value: Option<[u8; 32]>) {
+        if let Some(node) = &mut self.0 {
+            if ProgramTrieNode::edit(node, key, value) {
+                self.0 = None;
+            }
+        } else if let Some(v) = value {
+            self.0 = Some(std::sync::Arc::new(ProgramTrieNode::leaf(key, v)));
+        }
+    }
+}
+
+fn program_key_hash(key: &Key) -> [u8; 32] {
+    let mut h = crate::markout::Sha256::new();
+    h.update(b"semarb:reward-program-key:v1");
+    crate::markout::field(&mut h, &key.0);
+    crate::markout::field(&mut h, &key.1);
+    h.finalize()
+}
+
+fn hash_encoded<T: view::encoding::Encoded>(
+    h: &mut crate::markout::Sha256,
+    buf: &mut Vec<u8>,
+    value: &T,
+) {
+    buf.clear();
+    value.encode(buf);
+    crate::markout::field(h, buf);
+}
+
+fn program_value_hash(key: &Key, program: &Program) -> [u8; 32] {
+    let mut h = crate::markout::Sha256::new();
+    let mut buf = Vec::new();
+    h.update(b"semarb:reward-program-val:v1");
+    crate::markout::field(&mut h, &key.0);
+    crate::markout::field(&mut h, &key.1);
+    crate::markout::field(&mut h, &program.market.0);
+    crate::markout::field(&mut h, &program.market.1);
+    hash_encoded(&mut h, &mut buf, &program.reward);
+    crate::markout::field(&mut h, &program.asset.0);
+    crate::markout::field(&mut h, &program.asset.1);
+    match &program.period {
+        Period::Fixed { start, end, until } => {
+            h.update(b"F");
+            hash_encoded(&mut h, &mut buf, start);
+            hash_encoded(&mut h, &mut buf, end);
+            match until {
+                Some(u) => {
+                    h.update(b"1");
+                    hash_encoded(&mut h, &mut buf, u);
+                }
+                None => h.update(b"0"),
+            }
+        }
+        Period::RecurringLocalDay { since, tz, until } => {
+            h.update(b"R");
+            hash_encoded(&mut h, &mut buf, since);
+            crate::markout::field(&mut h, tz.name().as_bytes());
+            match until {
+                Some(u) => {
+                    h.update(b"1");
+                    hash_encoded(&mut h, &mut buf, u);
+                }
+                None => h.update(b"0"),
+            }
+        }
+    }
+    hash_encoded(&mut h, &mut buf, &program.target);
+    hash_encoded(&mut h, &mut buf, &program.discount);
+    match &program.max_spread {
+        Some(ms) => {
+            h.update(b"1");
+            hash_encoded(&mut h, &mut buf, ms);
+        }
+        None => h.update(b"0"),
+    }
+    hash_encoded(&mut h, &mut buf, &program.snapshot_seconds);
+    hash_encoded(&mut h, &mut buf, &program.anchor_share);
+    h.update([u8::from(program.both_sides)]);
+    hash_encoded(&mut h, &mut buf, &program.side_share);
+    h.update([u8::from(program.whole_level)]);
+    hash_encoded(&mut h, &mut buf, &program.minimum_payout);
+    match program.payout_business_days {
+        Some(days) => {
+            h.update(b"1");
+            h.update(days.to_le_bytes());
+        }
+        None => h.update(b"0"),
+    }
+    h.finalize()
+}
+
 /// The programs the tape has stated and the counts of what a quote joining the touch retained.
 #[derive(Clone, Default)]
 pub struct Rewards {
     // Each venue's declared rule, by the registry its programs are agreements of.
-    rules: BTreeMap<Vec<u8>, RestingRewardSpec>,
+    rules: std::sync::Arc<BTreeMap<Vec<u8>, RestingRewardSpec>>,
     // Programs whose end waits on their market's declaration, by market.
     waiting: BTreeMap<Key, Vec<(Key, exact::name::Agreement, Vec<Param>)>>,
     programs: std::sync::Arc<BTreeMap<Key, Program>>,
-    // SHA state immediately before the first empirical kind. Only a change
-    // in the declared programs invalidates this ordered v3 prefix.
-    program_prefix: std::sync::OnceLock<crate::markout::Sha256>,
+    // Persistent O(log N) order-independent SHA-256 trie over declared programs.
+    // Lazily initialized after checkpoint load; maintained incrementally on every `state()`.
+    program_commitment: std::sync::OnceLock<ProgramCommitment>,
     // Revision log keyed by market listing so incremental `Rewards::anchors` and
     // `RewardIndex::jobs` dirty only the affected market(s) when a program changes.
     market_revisions: std::sync::Arc<Revisions<Key>>,
@@ -1480,7 +1686,7 @@ pub struct Rewards {
     first_print_ns: BTreeMap<String, u64>,
     // Current refusal reason per program agreement key (idempotent across re-deliveries and
     // cleared if a waiting program later resolves).
-    refused: BTreeMap<Key, String>,
+    refused: std::sync::Arc<BTreeMap<Key, String>>,
     // Derived per-cut cache of resolved venue price grids for `market_change` rescoring
     // (invalidated immediately whenever `view.cut_u64()` advances, and bypassed for any origin
     // carrying time-bounded structural venue terms).
@@ -2035,6 +2241,24 @@ impl Rewards {
         self.programs.len()
     }
 
+    fn insert_rule(&mut self, registry: Vec<u8>, spec: RestingRewardSpec) {
+        if self.rules.get(&registry) != Some(&spec) {
+            std::sync::Arc::make_mut(&mut self.rules).insert(registry, spec);
+        }
+    }
+
+    fn insert_refusal(&mut self, key: Key, reason: String) {
+        if self.refused.get(&key) != Some(&reason) {
+            std::sync::Arc::make_mut(&mut self.refused).insert(key, reason);
+        }
+    }
+
+    fn remove_refusal(&mut self, key: &Key) {
+        if self.refused.contains_key(key) {
+            std::sync::Arc::make_mut(&mut self.refused).remove(key);
+        }
+    }
+
     /// Read an agreement's terms as a program of its registry's declared rule, where there is
     /// one. A program whose period ends at settlement and whose market declares no close yet waits
     /// for the market's terms.
@@ -2045,7 +2269,7 @@ impl Rewards {
         let key = scoped_key(agreement.id());
         match Program::read_inner(view, &spec, params) {
             Ok(Some(program)) => {
-                self.refused.remove(&key);
+                self.remove_refusal(&key);
                 if matches!(
                     program.period,
                     Period::RecurringLocalDay { until: None, .. }
@@ -2058,16 +2282,16 @@ impl Rewards {
                 self.state(key, program);
             }
             Ok(None) => {
-                self.refused.remove(&key);
+                self.remove_refusal(&key);
             }
             Err(ReadError::WaitingMarket(market, reason)) => {
                 let waiting = self.waiting.entry(market).or_default();
                 waiting.retain(|(id, _, _)| id != &key);
                 waiting.push((key.clone(), agreement.clone(), params.to_vec()));
-                self.refused.insert(key, reason);
+                self.insert_refusal(key, reason);
             }
             Err(ReadError::Failed(reason)) => {
-                self.refused.insert(key, reason);
+                self.insert_refusal(key, reason);
             }
         }
     }
@@ -2084,13 +2308,13 @@ impl Rewards {
     /// Reset declared rules, programs, and refusals before re-reading a tape prefix on rebuild,
     /// while preserving the empirical retention counts in `self.kinds`.
     pub fn reset_declarations(&mut self) {
-        self.rules.clear();
+        self.rules = Default::default();
         self.waiting.clear();
-        self.program_prefix.take();
+        self.program_commitment = std::sync::OnceLock::from(ProgramCommitment::default());
         self.programs = Default::default();
         self.of_market = Default::default();
         self.market_revisions = Default::default();
-        self.refused.clear();
+        self.refused = Default::default();
         self.dirty_grid_markets.clear();
         self.dirty_grid_reset = true;
     }
@@ -2105,8 +2329,7 @@ impl Rewards {
     ) {
         if let Event::VenueTermDeclared(record) = event {
             if let VenueTermRule::RestingReward(spec) = &record.rule {
-                self.rules
-                    .insert(spec.program_registry.as_bytes().to_vec(), (**spec).clone());
+                self.insert_rule(spec.program_registry.as_bytes().to_vec(), (**spec).clone());
             }
         }
         if let Event::AgreementTerms { agreement, params } = event {
@@ -2123,11 +2346,11 @@ impl Rewards {
         agreements: &BTreeMap<Key, (exact::name::Agreement, Vec<Param>)>,
     ) {
         self.waiting.clear();
-        self.program_prefix.take();
+        self.program_commitment = std::sync::OnceLock::from(ProgramCommitment::default());
         self.programs = Default::default();
         self.of_market = Default::default();
         self.market_revisions = Default::default();
-        self.refused.clear();
+        self.refused = Default::default();
         self.dirty_grid_markets.clear();
         self.dirty_grid_reset = true;
         for (agreement, params) in agreements.values() {
@@ -2141,8 +2364,7 @@ impl Rewards {
         for event in &step.events {
             if let Event::VenueTermDeclared(record) = event {
                 if let VenueTermRule::RestingReward(spec) = &record.rule {
-                    self.rules
-                        .insert(spec.program_registry.as_bytes().to_vec(), (**spec).clone());
+                    self.insert_rule(spec.program_registry.as_bytes().to_vec(), (**spec).clone());
                 }
             }
             if let Event::AgreementTerms { agreement, params } = event {
@@ -2152,7 +2374,7 @@ impl Rewards {
             }
             if let Event::ListingDeclared { listing, .. } = event {
                 let key = scoped_key(listing.id());
-                self.refused.remove(&key);
+                self.remove_refusal(&key);
                 self.retry(view, &key);
             }
         }
@@ -2172,7 +2394,7 @@ impl Rewards {
         self.reset_declarations();
         for record in view.venue_terms().values() {
             if let VenueTermRule::RestingReward(spec) = &record.rule {
-                self.rules.insert(spec.program_registry.as_bytes().to_vec(), (**spec).clone());
+                self.insert_rule(spec.program_registry.as_bytes().to_vec(), (**spec).clone());
             }
         }
         let registries: Vec<Vec<u8>> = self.rules.keys().cloned().collect();
@@ -2206,7 +2428,7 @@ impl Rewards {
             rules: self.rules.clone(),
             waiting: BTreeMap::new(),
             programs: self.programs.clone(),
-            program_prefix: self.program_prefix.clone(),
+            program_commitment: self.program_commitment.clone(),
             of_market: self.of_market.clone(),
             market_revisions: self.market_revisions.clone(),
             open: BTreeMap::new(),
@@ -2222,51 +2444,23 @@ impl Rewards {
         }
     }
 
-    fn hash_programs(&self) -> crate::markout::Sha256 {
-        let mut h = crate::markout::Sha256::new();
-        h.update(b"semarb:reward-counts:v4");
+    fn build_program_commitment(&self) -> ProgramCommitment {
+        let mut commitment = ProgramCommitment::default();
         for (key, program) in self.programs.iter() {
-            crate::markout::field(&mut h, &key.0);
-            crate::markout::field(&mut h, &key.1);
-            crate::markout::field(&mut h, format_ratio(&program.reward).as_bytes());
-            match &program.period {
-                Period::Fixed { start, end, until } => {
-                    h.update(b"F");
-                    crate::markout::field(
-                        &mut h,
-                        format_ratio(&start.ticks_ns().to_q()).as_bytes(),
-                    );
-                    crate::markout::field(&mut h, format_ratio(&end.ticks_ns().to_q()).as_bytes());
-                    if let Some(u) = until {
-                        crate::markout::field(
-                            &mut h,
-                            format_ratio(&u.ticks_ns().to_q()).as_bytes(),
-                        );
-                    }
-                }
-                Period::RecurringLocalDay { since, tz, until } => {
-                    h.update(b"R");
-                    crate::markout::field(
-                        &mut h,
-                        format_ratio(&since.ticks_ns().to_q()).as_bytes(),
-                    );
-                    crate::markout::field(&mut h, tz.name().as_bytes());
-                    if let Some(u) = until {
-                        crate::markout::field(
-                            &mut h,
-                            format_ratio(&u.ticks_ns().to_q()).as_bytes(),
-                        );
-                    }
-                }
-            }
-            crate::markout::field(&mut h, format_ratio(&program.side_share).as_bytes());
+            commitment.set(program_key_hash(key), Some(program_value_hash(key, program)));
         }
-        h
+        commitment
     }
 
     /// Keep the declared programs and counted kinds in canonical order.
     pub fn digest(&self) -> [u8; 32] {
-        let mut h = self.program_prefix.get_or_init(|| self.hash_programs()).clone();
+        let mut h = crate::markout::Sha256::new();
+        h.update(b"semarb:reward-counts:v5");
+        let programs_root = self
+            .program_commitment
+            .get_or_init(|| self.build_program_commitment())
+            .root();
+        h.update(programs_root);
         for (kind, count) in self.kinds.iter() {
             crate::markout::field(&mut h, format!("{kind:?}").as_bytes());
             h.update(count.first.to_le_bytes());
@@ -2319,7 +2513,7 @@ impl Rewards {
                 continue;
             }
             let Some(book) = view.market.book(&origin, listing) else {
-                self.refused.insert(
+                self.insert_refusal(
                     market,
                     "reward: a program's market shows no full book to walk".into(),
                 );
@@ -2723,13 +2917,13 @@ impl Rewards {
     ) {
         let now = &at.ticks_ns().to_q();
         let Some((tick, _)) = resolved_grid else {
-            self.refused.insert(
+            self.insert_refusal(
                 market.clone(),
                 "reward: a program's market resolves no price tick".into(),
             );
             return;
         };
-        self.refused.remove(market);
+        self.remove_refusal(market);
         let Some(programs) = self.of_market.get(market) else {
             return;
         };
@@ -2822,7 +3016,12 @@ impl Rewards {
                 }
             }
         }
-        self.program_prefix.take();
+        if self.programs.is_empty() {
+            let _ = self.program_commitment.set(ProgramCommitment::default());
+        }
+        if let Some(commitment) = self.program_commitment.get_mut() {
+            commitment.set(program_key_hash(&id), Some(program_value_hash(&id, &program)));
+        }
         std::sync::Arc::make_mut(&mut self.market_revisions).mark(program.market.clone());
         let is_new_market = !self.of_market.contains_key(&program.market);
         let listed = std::sync::Arc::make_mut(&mut self.of_market)
@@ -4811,8 +5010,9 @@ mod tests {
         let original = rewards.digest();
         let frozen = rewards.counts();
         rewards.state(id.clone(), p.clone());
-        assert!(rewards.program_prefix.get().is_some());
+        assert!(rewards.program_commitment.get().is_some());
         assert!(std::sync::Arc::ptr_eq(&rewards.programs, &frozen.programs));
+        assert!(std::sync::Arc::ptr_eq(&rewards.refused, &frozen.refused));
         assert!(rewards.open.contains_key(&id));
         p.market = scoped_key(Agreement::of(Name::of(b"control market", b"new")).id());
         rewards.state(id.clone(), p.clone());
@@ -4820,12 +5020,64 @@ mod tests {
         assert!(rewards.open.contains_key(&other));
         assert_eq!(rewards.of_market[&market()], vec![other]);
         assert_eq!(rewards.of_market[&p.market], vec![id.clone()]);
-        assert!(rewards.program_prefix.get().is_none());
+        // Persistent CoW trie stays live in O(log N) while keeping `frozen` bit-identical.
+        assert!(rewards.program_commitment.get().is_some());
         assert_eq!(frozen.of_market[&market()].len(), 2);
+        assert_eq!(frozen.digest(), original);
+        assert_eq!(
+            rewards.program_commitment.get().expect("incremental trie").root(),
+            rewards.build_program_commitment().root()
+        );
         p.reward = Q::from_u64(7);
         rewards.state(id, p);
         assert_ne!(rewards.digest(), original);
         assert_eq!(frozen.digest(), original);
+        assert_eq!(
+            rewards.program_commitment.get().expect("incremental trie").root(),
+            rewards.build_program_commitment().root()
+        );
+    }
+
+    #[test]
+    fn incremental_program_commitment_is_order_independent_and_matches_cold_checkpoint_reload() {
+        let mut forward = Rewards::default();
+        let mut reverse = Rewards::default();
+        let mut entries = Vec::new();
+        for idx in 0..32u64 {
+            let id = scoped_key(
+                Agreement::of(Name::of(b"program", format!("p-{idx}").as_bytes())).id(),
+            );
+            let mut p = program(1000 + idx, q(1, 2), Q::zero(), idx % 2 == 0, None);
+            p.market = scoped_key(
+                Agreement::of(Name::of(b"market", format!("m-{idx}").as_bytes())).id(),
+            );
+            entries.push((id, p));
+        }
+        for (id, p) in &entries {
+            forward.state(id.clone(), p.clone());
+        }
+        for (id, p) in entries.iter().rev() {
+            reverse.state(id.clone(), p.clone());
+        }
+        assert_eq!(forward.digest(), reverse.digest());
+        // Mutate one entry in both orders and confirm persistent CoW snapshot isolation.
+        let snap = forward.counts();
+        let snap_digest = snap.digest();
+        let mut edited = entries[7].1.clone();
+        edited.reward = Q::from_u64(999_999);
+        forward.state(entries[7].0.clone(), edited.clone());
+        reverse.state(entries[7].0.clone(), edited);
+        assert_eq!(forward.digest(), reverse.digest());
+        assert_ne!(forward.digest(), snap_digest);
+        assert_eq!(snap.digest(), snap_digest);
+        // Simulate Store checkpoint round-trip where `program_commitment` starts uninitialized.
+        let mut bytes = Vec::new();
+        crate::outcome::observation::checkpoint::Store::save(&forward, &mut bytes).unwrap();
+        let reloaded: Rewards =
+            crate::outcome::observation::checkpoint::Store::load(&mut bytes.as_slice()).unwrap();
+        assert!(reloaded.program_commitment.get().is_none());
+        assert_eq!(reloaded.digest(), forward.digest());
+        assert!(reloaded.program_commitment.get().is_some());
     }
 
     #[test]
@@ -5144,9 +5396,7 @@ mod tests {
     fn live_settlement_program_waits_for_market_close_and_clears_refusal_idempotently() {
         let mut rewards = Rewards::default();
         let spec = pmus_spec();
-        rewards
-            .rules
-            .insert(spec.program_registry.as_bytes().to_vec(), spec);
+        rewards.insert_rule(spec.program_registry.as_bytes().to_vec(), spec);
         let prog_ag = Agreement::of(Name::of(b"polymarket-us incentive period", b"m_live/p1"));
         let market_ag = Agreement::of(Name::of(b"polymarket-us market", b"m_live"));
         let start = 1_797_224_400u64;
@@ -6003,7 +6253,7 @@ mod checkpoint {
     record!(Window { start_ns, price, tail_price, scores, spread_tier, last_ns, factor, integral, filled });
     record!(Program { market, reward, asset, period, target, discount, max_spread, snapshot_seconds,
         anchor_share, both_sides, side_share, whole_level, minimum_payout, payout_business_days });
-    record!(Rewards { rules, waiting, programs, of_market, open, kinds, first_print_ns, refused; derive program_prefix, retention, market_revisions, grid_cache_cut, grid_cache, grid_time_bounded, dirty_grid_markets, dirty_grid_reset });
+    record!(Rewards { rules, waiting, programs, of_market, open, kinds, first_print_ns, refused; derive program_commitment, retention, market_revisions, grid_cache_cut, grid_cache, grid_time_bounded, dirty_grid_markets, dirty_grid_reset });
 
     impl Store for Period {
         fn save(&self, out: &mut impl Write) -> io::Result<()> {
