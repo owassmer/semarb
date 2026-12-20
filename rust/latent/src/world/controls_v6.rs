@@ -315,6 +315,23 @@ fn control_3_step0_isotropic_whitened_recall_retrieves_cfb_and_coinbase_for_kxbt
         },
     );
     cut += 1;
+    // Also add an unregistered 1-tick historical sports play-by-play StreamTick distractor
+    // (must stay out of STRATUM_LIVE_REPORTED & bulk coding until proven streaming on tick 2).
+    step_event(
+        &mut folded,
+        &mut history,
+        cut,
+        4_600_000_000,
+        Event::StreamTick {
+            party: Party::of(Scoped::of(b"party", b"kalshi")),
+            quantity: Quantity::of(Scoped::of(b"kalshi game_stats", b"game1:Q4:free_throw")),
+            stream_label: "free_throw_in@0:43".into(),
+            value: Q::one(),
+            unit: usd_unit.clone(),
+            valid_at: None,
+        },
+    );
+    cut += 1;
     let cfb_party = Party::of(Scoped::of(b"party", b"cfbenchmarks"));
     let brti_qty = Quantity::of(Scoped::of(b"index", b"BRTI"));
     step_event(
@@ -1501,6 +1518,22 @@ fn stage2_tighten_controls_weight_decay_survival_alpha_structured_recall_and_rep
             quantity: brti_qty.clone(),
             stream_label: "Bitcoin Real Time Index".into(),
             value: Q::from_u64(95000),
+            unit: unit.clone(),
+            valid_at: None,
+        },
+    );
+    // Second tick proves an unregistered continuous StreamTick live (samples >= 2), while
+    // one-shot OfficialRelease and 1-tick sports play-by-play stay in the ended stratum.
+    step_event(
+        &mut folded,
+        &mut history,
+        3,
+        1_100_000_000,
+        Event::StreamTick {
+            party: cfb_party.clone(),
+            quantity: brti_qty.clone(),
+            stream_label: "Bitcoin Real Time Index".into(),
+            value: Q::from_u64(95010),
             unit,
             valid_at: None,
         },
@@ -1511,8 +1544,8 @@ fn stage2_tighten_controls_weight_decay_survival_alpha_structured_recall_and_rep
         &folded,
         &proc,
         Stamp {
-            wall_ns: 1_000_000_000,
-            monotonic_ns: 1_000_000_000,
+            wall_ns: 1_100_000_000,
+            monotonic_ns: 1_100_000_000,
         },
         "coinbase",
         &btc_spot,

@@ -535,6 +535,18 @@ impl History {
         census
     }
 
+    /// Whether a `Subject::Reported` stream matches a registered declarative `SeriesDescriptor`
+    /// (known continuous price-discovery / benchmark feed). Unregistered one-shot `StreamTick`s
+    /// (e.g. 53k+ historical play-by-play sports events / milestones) stay out of
+    /// `STRATUM_LIVE_REPORTED` and bulk coding until they prove streaming (`samples >= 2`) or are
+    /// explicitly cited by an observed listing.
+    fn is_registered_reported(&self, party: &exact::name::Party, quantity: &Quantity) -> bool {
+        let publisher = String::from_utf8_lossy(party.id().code());
+        let measure = String::from_utf8_lossy(quantity.id().registry());
+        self.series_descriptors
+            .contains_key(&(publisher.into_owned(), measure.into_owned()))
+    }
+
     /// Code every subject first tracked since the last coding, from its own statements, before any
     /// recall reads the memory.
     fn code_uncoded(
@@ -943,10 +955,22 @@ impl History {
                             &mut latest,
                             &mut anchor,
                         );
-                        // One-shot historical `OfficialRelease` enters the ended stratum unless/until
-                        // a continuous `StreamTick` arrives, keeping `STRATUM_LIVE_REPORTED` pure
-                        // for live streaming price-discovery benchmarks (CF Benchmarks, Pyth, etc.).
-                        if matches!(event, Event::OfficialRelease { .. }) {
+                        // One-shot historical `OfficialRelease` and unregistered 1-tick
+                        // `StreamTick`s (e.g. 53k+ historical play-by-play sports events) enter
+                        // the ended stratum until a second `StreamTick` proves them live, keeping
+                        // `STRATUM_LIVE_REPORTED` and bulk coding pure for real streaming feeds
+                        // (CF Benchmarks, Pyth, Chainlink, Deribit, etc.).
+                        let reported_live = match &subject {
+                            Subject::Reported { party, quantity } => {
+                                !matches!(event, Event::OfficialRelease { .. })
+                                    && self.is_registered_reported(party, quantity)
+                            }
+                            Subject::Agreement(_)
+                            | Subject::Intervention(_)
+                            | Subject::Source(_)
+                            | Subject::Desk => true,
+                        };
+                        if matches!(subject, Subject::Reported { .. }) && !reported_live {
                             anchor.ended = true;
                         }
                         let _ = mask;
@@ -956,9 +980,6 @@ impl History {
                         let activity = event_carries_market_activity(event);
                         let queue_now = match &subject {
                             Subject::Source(_) => true,
-                            // Skip bulk coding of 50k+ ended one-shot historical OfficialReleases
-                            // (live StreamTicks have ended == false and are coded immediately;
-                            // explicitly cited OfficialReleases are coded on demand in observe()).
                             Subject::Reported { .. } => !ended,
                             Subject::Agreement(_) => activity && !ended,
                             Subject::Intervention(_) | Subject::Desk => false,
