@@ -1270,7 +1270,17 @@ impl History {
         let mut recent_flow_rate = 0.0f32;
         if let Some(t) = self.track(&Subject::Agreement(listing.clone()).key()) {
             latest = t.latest;
-            physical::update_ex_ante_tte(at.wall_ns, &mut latest, &t.anchor);
+            if t.anchor.expiry_needs_resolve {
+                let mut resolved_anchor = t.anchor.clone();
+                if let Some(l) = view.listing(listing) {
+                    resolved_anchor.ex_ante_expiry_ns = l
+                        .ex_ante_scheduled_expiry()
+                        .and_then(|inst| physical::int_to_u64(inst.ticks_ns()));
+                }
+                physical::update_ex_ante_tte(at.wall_ns, &mut latest, &resolved_anchor);
+            } else {
+                physical::update_ex_ante_tte(at.wall_ns, &mut latest, &t.anchor);
+            }
             event_filtered = t.event_filtered;
             event_filtered_std = physical::scale_std(&t.event_filtered, &t.event_filtered_sq);
             event_filtered_grad = t.event_filtered_grad;

@@ -15,10 +15,11 @@ use crate::number::{count_of, float_of, integer, NUMBER};
 use crate::subject::Subject;
 use burn::tensor::ElementConversion;
 use exact::instant::{Precision, UtcInstant};
-use exact::name::{Agreement, Clock, Scoped};
+use exact::name::{Agreement, Clock, Quantity, Scoped};
 use exact::num::{Int, Mag, PosMag, Sign, Q};
-use exact::schema::{BookExtent, Side};
+use exact::schema::{BookExtent, Param, ParamValue, Side};
 use exact::unit::Dimension;
+use std::sync::OnceLock;
 use view::{Event, Ladder, LifecycleKind, Stamp};
 
 // classified(measured_machine): orthogonal physical channel layout width (71 floats: 37 book + 9 print + 12 reported + 13 lifecycle/rfq/schedule)
@@ -184,11 +185,16 @@ pub(super) struct Anchor64 {
     pub tick_step: Option<f64>,
     /// Cached `(start, end, step)` price bands when `ResolvedVenueTerms::price_bands` is non-empty.
     pub tick_bands: Vec<(f64, f64, f64)>,
-    /// `View::venue_terms().len()` when tick metadata was resolved.
+    /// `View::structural_venue_terms_for(origin).count()` when tick metadata was resolved (ignores
+    /// non-structural `RestingReward` incentive additions that cannot alter price ticks).
     pub tick_terms_len: usize,
     /// Cache validity state for `tick_step` / `tick_bands`.
     pub tick_cache: TickCache,
     pub ex_ante_expiry_ns: Option<u64>,
+    /// Whether `ex_ante_expiry_ns` still needs parent-agreement lineage resolution when the
+    /// listing first receives a live book/trade or is explicitly observed (avoids eager
+    /// `View::resolved_listing` across hundreds of thousands of unquoted declarations).
+    pub expiry_needs_resolve: bool,
     pub ended: bool,
     /// Exponentially decayed trade + book-depletion volume per second (for physical fill hazard).
     pub flow_rate: f64,
@@ -394,45 +400,151 @@ pub(super) struct TickQuery<'a> {
     pub stamp: Stamp,
 }
 
-/// Populate `anchor`'s cached tick schedule from `View::resolve_venue_terms` (passing the direct
-/// `Listing` lookup to avoid scanning by code), falling back to adjacent ladder step on miss.
-fn refresh_tick_cache(view: &view::View, query: &TickQuery<'_>, anchor: &mut Anchor64) {
-    let terms_len = view.venue_terms().len();
-    anchor.tick_terms_len = terms_len;
-    if let Ok(code) = std::str::from_utf8(query.listing.id().code()) {
-        let ticks = match PosMag::from_u64(query.stamp.wall_ns) {
-            Some(mag) => Int::Of {
-                sign: Sign::Pos,
-                mag,
-            },
-            None => Int::Zero,
-        };
-        let at = UtcInstant::on(
-            Clock::of(Scoped::of(b"clock", b"host_utc")),
-            ticks,
-            Precision::of(PosMag::one()),
-        );
-        let direct = view.listing(query.listing);
-        if let Ok(terms) =
-            view.resolve_venue_terms(query.origin, "", code, direct.as_ref(), &[], &at)
-        {
-            let base = q_to_f64(&terms.price_tick.to_q()).filter(|v| v.is_finite() && *v > 0.0);
-            let mut bands = Vec::with_capacity(terms.price_bands.len());
-            for band in &terms.price_bands {
-                if let (Some(lo), Some(hi), Some(step)) = (
-                    q_to_f64(&band.start),
-                    q_to_f64(&band.end),
-                    q_to_f64(&band.step.to_q()),
-                ) {
-                    if lo.is_finite() && hi.is_finite() && step.is_finite() && step > 0.0 {
-                        bands.push((lo, hi, step));
+struct ExpiryQuantities {
+    can_close_early: Quantity,
+    close_time: Quantity,
+    window_end: Quantity,
+}
+
+fn expiry_quantities() -> &'static ExpiryQuantities {
+    static QUANTITIES: OnceLock<ExpiryQuantities> = OnceLock::new();
+    QUANTITIES.get_or_init(|| ExpiryQuantities {
+        can_close_early: Quantity::of(Scoped::of(b"term", b"can_close_early")),
+        close_time: Quantity::of(Scoped::of(b"term", b"close time")),
+        window_end: Quantity::of(Scoped::of(b"term", b"window_end")),
+    })
+}
+
+struct DirectExpiryScan {
+    can_close_early: Option<bool>,
+    close_time: Option<u64>,
+    window_end: Option<u64>,
+    has_parent: bool,
+    touches_expiry: bool,
+    has_non_inline: bool,
+}
+
+fn scan_expiry_params(params: &[Param]) -> DirectExpiryScan {
+    let q = expiry_quantities();
+    let mut can_close_early: Option<bool> = None;
+    let mut can_close_conflict = false;
+    let mut close_time: Option<u64> = None;
+    let mut close_conflict = false;
+    let mut window_end: Option<u64> = None;
+    let mut window_conflict = false;
+    let mut has_parent = false;
+    let mut touches_expiry = false;
+    let mut has_non_inline = false;
+
+    for param in params {
+        match &param.value {
+            ParamValue::Inline { .. } => {}
+            ParamValue::Agreement { .. } => {
+                has_parent = true;
+                has_non_inline = true;
+            }
+            ParamValue::Flag { value } => {
+                has_non_inline = true;
+                if param.quantity == q.can_close_early {
+                    touches_expiry = true;
+                    match can_close_early {
+                        None => can_close_early = Some(*value),
+                        Some(prev) if prev == *value => {}
+                        Some(_) => can_close_conflict = true,
                     }
                 }
             }
-            anchor.tick_step = base;
-            anchor.tick_bands = bands;
-            anchor.tick_cache = TickCache::FromTerms;
-            return;
+            ParamValue::Instant { value } => {
+                has_non_inline = true;
+                if param.quantity == q.close_time {
+                    touches_expiry = true;
+                    if let Some(ns) = int_to_u64(value.ticks_ns()) {
+                        match close_time {
+                            None => close_time = Some(ns),
+                            Some(prev) if prev == ns => {}
+                            Some(_) => close_conflict = true,
+                        }
+                    }
+                } else if param.quantity == q.window_end {
+                    touches_expiry = true;
+                    if let Some(ns) = int_to_u64(value.ticks_ns()) {
+                        match window_end {
+                            None => window_end = Some(ns),
+                            Some(prev) if prev == ns => {}
+                            Some(_) => window_conflict = true,
+                        }
+                    }
+                }
+            }
+            ParamValue::Scalar { .. }
+            | ParamValue::Asset { .. }
+            | ParamValue::Quantity { .. }
+            | ParamValue::Legs { .. }
+            | ParamValue::Source { .. } => {
+                has_non_inline = true;
+            }
+        }
+    }
+
+    DirectExpiryScan {
+        can_close_early: if can_close_conflict { None } else { can_close_early },
+        close_time: if close_conflict { None } else { close_time },
+        window_end: if window_conflict { None } else { window_end },
+        has_parent,
+        touches_expiry,
+        has_non_inline,
+    }
+}
+
+/// Populate `anchor`'s cached tick schedule from `View::resolve_venue_terms` (passing the direct
+/// `Listing` lookup to avoid scanning by code), falling back to adjacent ladder step on miss.
+fn refresh_tick_cache(view: &view::View, query: &TickQuery<'_>, anchor: &mut Anchor64) {
+    let terms_len = view.structural_venue_terms_for(query.origin).count();
+    anchor.tick_terms_len = terms_len;
+    if view.holds_listing(query.listing) {
+        if let Ok(code) = std::str::from_utf8(query.listing.id().code()) {
+            let ticks = match PosMag::from_u64(query.stamp.wall_ns) {
+                Some(mag) => Int::Of {
+                    sign: Sign::Pos,
+                    mag,
+                },
+                None => Int::Zero,
+            };
+            let at = UtcInstant::on(
+                Clock::of(Scoped::of(b"clock", b"host_utc")),
+                ticks,
+                Precision::of(PosMag::one()),
+            );
+            let direct = view.listing(query.listing);
+            if anchor.expiry_needs_resolve {
+                if let Some(l) = direct.as_ref() {
+                    anchor.ex_ante_expiry_ns = l
+                        .ex_ante_scheduled_expiry()
+                        .and_then(|inst| int_to_u64(inst.ticks_ns()));
+                    anchor.expiry_needs_resolve = false;
+                }
+            }
+            if let Ok(terms) =
+                view.resolve_venue_terms(query.origin, "", code, direct.as_ref(), &[], &at)
+            {
+                let base = q_to_f64(&terms.price_tick.to_q()).filter(|v| v.is_finite() && *v > 0.0);
+                let mut bands = Vec::with_capacity(terms.price_bands.len());
+                for band in &terms.price_bands {
+                    if let (Some(lo), Some(hi), Some(step)) = (
+                        q_to_f64(&band.start),
+                        q_to_f64(&band.end),
+                        q_to_f64(&band.step.to_q()),
+                    ) {
+                        if lo.is_finite() && hi.is_finite() && step.is_finite() && step > 0.0 {
+                            bands.push((lo, hi, step));
+                        }
+                    }
+                }
+                anchor.tick_step = base;
+                anchor.tick_bands = bands;
+                anchor.tick_cache = TickCache::FromTerms;
+                return;
+            }
         }
     }
     anchor.tick_bands.clear();
@@ -443,13 +555,14 @@ fn refresh_tick_cache(view: &view::View, query: &TickQuery<'_>, anchor: &mut Anc
 }
 
 /// Evaluate the cached discrete tick step for `anchor` at optional reference price `price_f64`,
-/// refreshing the cache ONLY when `TickCache::Unresolved` or `venue_terms().len()` changed.
+/// refreshing the cache ONLY when `TickCache::Unresolved` or the origin's structural venue term
+/// count changed.
 pub(super) fn resolve_tick_cached(
     view: &view::View,
     query: &TickQuery<'_>,
     anchor: &mut Anchor64,
 ) -> Option<f64> {
-    let terms_len = view.venue_terms().len();
+    let terms_len = view.structural_venue_terms_for(query.origin).count();
     if anchor.tick_cache == TickCache::Unresolved || anchor.tick_terms_len != terms_len {
         refresh_tick_cache(view, query, anchor);
     } else if anchor.tick_cache == TickCache::NoTerms
@@ -597,7 +710,7 @@ fn cks_ofi(bid: TouchTransition, ask: TouchTransition) -> (f64, f64, f64) {
     (bid_ofi - ask_ofi, bid_depl, ask_depl)
 }
 
-fn int_to_u64(t: &Int) -> Option<u64> {
+pub(super) fn int_to_u64(t: &Int) -> Option<u64> {
     match t {
         Int::Zero => Some(0),
         Int::Of {
@@ -990,23 +1103,39 @@ pub(super) fn apply_event(
                 anchor,
             );
         }
-        Event::ListingDeclared { listing, .. } => {
+        Event::ListingDeclared { params, .. } => {
             mask.meta = true;
             anchor.tick_cache = TickCache::Unresolved;
-            if let Some(l) = folded.view.listing(listing) {
-                anchor.ex_ante_expiry_ns = l
-                    .ex_ante_scheduled_expiry()
-                    .and_then(|inst| int_to_u64(inst.ticks_ns()));
+            let scan = scan_expiry_params(params);
+            if scan.can_close_early == Some(true) {
+                anchor.ex_ante_expiry_ns = scan.window_end;
+                anchor.expiry_needs_resolve = scan.window_end.is_none() && scan.has_parent;
+            } else if scan.close_time.is_some() {
+                anchor.ex_ante_expiry_ns = scan.close_time;
+                anchor.expiry_needs_resolve = scan.can_close_early.is_none() && scan.has_parent;
+            } else {
+                anchor.ex_ante_expiry_ns = scan.window_end;
+                anchor.expiry_needs_resolve = scan.has_parent;
             }
             update_ex_ante_tte(stamp.wall_ns, latest, anchor);
         }
-        Event::AgreementTerms { agreement, .. } => {
+        Event::AgreementTerms { agreement, params } => {
             mask.meta = true;
-            anchor.tick_cache = TickCache::Unresolved;
-            if let Some(l) = folded.view.listing(agreement) {
-                anchor.ex_ante_expiry_ns = l
-                    .ex_ante_scheduled_expiry()
-                    .and_then(|inst| int_to_u64(inst.ticks_ns()));
+            let scan = scan_expiry_params(params);
+            if scan.has_non_inline && folded.view.holds_listing(agreement) {
+                anchor.tick_cache = TickCache::Unresolved;
+            }
+            if scan.touches_expiry || scan.has_parent {
+                if scan.can_close_early == Some(true) {
+                    anchor.ex_ante_expiry_ns = scan.window_end;
+                    anchor.expiry_needs_resolve =
+                        scan.window_end.is_none() && folded.view.holds_listing(agreement);
+                } else if scan.can_close_early == Some(false) && scan.close_time.is_some() {
+                    anchor.ex_ante_expiry_ns = scan.close_time;
+                    anchor.expiry_needs_resolve = false;
+                } else if folded.view.holds_listing(agreement) {
+                    anchor.expiry_needs_resolve = true;
+                }
             }
             update_ex_ante_tte(stamp.wall_ns, latest, anchor);
         }
