@@ -1219,6 +1219,11 @@ fn run(
         if skip_branches {
             (Some(active_priced), BTreeMap::new(), BTreeMap::new())
         } else {
+            // Schedule smaller affected scopes first (breaking ties deterministically by branch
+            // index) so fast 1-claim/2-claim conditional triggers never starve behind slow
+            // multi-claim branches under `LIVE_BRANCH_BUDGET`.
+            let mut order: Vec<usize> = (0..work.len()).collect();
+            order.sort_by_key(|&pos| (work[pos].1.len(), work[pos].0));
             let next = std::sync::atomic::AtomicUsize::new(0);
             let workers = (std::thread::available_parallelism()
                 .map_err(|e| e.to_string())?
@@ -1230,15 +1235,17 @@ fn run(
             let send = Arc::new(send);
             let collected = std::thread::scope(|scope| -> Result<Answers, String> {
                 let auction = &auction;
+                let order = &order;
                 for _ in 0..workers {
                     let input = &input;
                     let work = &work;
                     let next = &next;
                     let sender = send.clone();
                     scope.spawn(move || {
-                        while let Some((index, affected)) =
-                            work.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                        while let Some(&pos) =
+                            order.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
                         {
+                            let (index, affected) = &work[pos];
                             if auction.stop.load(Ordering::Acquire)
                                 || live_branch_expiry.is_some_and(|t| Instant::now() >= t)
                             {
@@ -1272,7 +1279,7 @@ fn run(
                 )?;
                 auction.stop.store(true, Ordering::Relaxed);
                 drop(answers);
-                next.store(work.len(), std::sync::atomic::Ordering::Relaxed);
+                next.store(order.len(), std::sync::atomic::Ordering::Relaxed);
                 Ok(out)
             })?;
             (Some(active_priced), collected.results, collected.repriced)

@@ -651,7 +651,8 @@ impl Projector {
             self.slot_track.resize(cells.len(), None);
         }
         let mut invalid = resolve.clone();
-        let mut known_slots: BTreeMap<Name, usize> = BTreeMap::new();
+        let mut known_slots: std::collections::HashMap<Name, usize> =
+            std::collections::HashMap::with_capacity(slots.len());
         let mut fast_skipped = 0usize;
         for &slot in &slots {
             let cell = &cells[slot];
@@ -844,37 +845,57 @@ impl Projector {
             } else if drivers.remove(&name) {
                 changed_drivers.insert(name.clone());
             }
-            // Fast-skip projected books whose cell, standing, and resolution are 100% unchanged
-            // (crucial both after a `.changes` reread and on restated market snapshots), and reuse
-            // the computed `Standing` when the cell did move so `Standing::of` is never run twice.
+            // Fast-path projected books when resolution does not need rebuilding: one single
+            // `BTreeMap::get_mut` lookup handles BOTH unchanged fast-skip AND steady-state book
+            // price updates in-place (1 lookup instead of 4, zero `readers`/`exclude`/`by_origin`).
             let mut computed_standing = None;
             if !must_resolve {
-                if let (Some(old), Some(slot), Some(cell)) = (books.get(&name), current_slot, current_cell) {
-                    let standing = Standing::of(view, &name.0, &cell.listing);
-                    if old.slot == slot && *old.cell == *cell && old.standing == standing {
-                        slot_track[slot] = Some((name, SlotKind::Active));
-                        continue;
-                    }
-                    computed_standing = Some(standing);
-                } else if !held && !books.contains_key(&name) {
-                    let empty = match current_cell {
-                        None => true,
-                        Some(cell) => match (&cell.book, &cell.top) {
+                if let (Some(slot), Some(cell)) = (current_slot, current_cell) {
+                    if let Some(old_arc) = books.get_mut(&name) {
+                        let standing = Standing::of(view, &name.0, &cell.listing);
+                        if old_arc.slot == slot && *old_arc.cell == *cell && old_arc.standing == standing {
+                            slot_track[slot] = Some((name, SlotKind::Active));
+                            continue;
+                        }
+                        if old_arc.slot == slot && old_arc.resolution.is_ok() && (held || is_acting) {
+                            let non_empty = match (&cell.book, &cell.top) {
+                                (Some(book), _) => !book.bids.is_empty() || !book.asks.is_empty(),
+                                (None, Some(top)) => !top.bids.is_empty() || !top.asks.is_empty(),
+                                (None, None) => false,
+                            };
+                            if held || non_empty {
+                                let new_cell = Arc::new(cell.clone());
+                                *old_arc = Arc::new(Projected {
+                                    slot,
+                                    cell: Arc::clone(&new_cell),
+                                    resolution: old_arc.resolution.clone(),
+                                    standing,
+                                });
+                                index.update_named(slot, &name, &new_cell);
+                                changed.insert(name.clone(), slot);
+                                dirty_slots.insert(slot);
+                                slot_track[slot] = Some((name, SlotKind::Active));
+                                continue;
+                            }
+                        }
+                        computed_standing = Some(standing);
+                    } else if !held {
+                        let empty = match (&cell.book, &cell.top) {
                             (Some(book), _) => book.bids.is_empty() && book.asks.is_empty(),
                             (None, Some(top)) => top.bids.is_empty() && top.asks.is_empty(),
                             (None, None) => true,
-                        },
-                    };
-                    if empty
-                        && ((current_cell.is_none() && !excluded.contains_key(&name))
-                            || (current_cell.is_some()
-                                && excluded.get(&name).is_some_and(|r| r == "book: no displayed level")))
-                    {
-                        if let Some(slot) = current_slot {
+                        };
+                        if empty
+                            && excluded
+                                .get(&name)
+                                .is_some_and(|r| r == "book: no displayed level")
+                        {
                             slot_track[slot] = Some((name, SlotKind::EmptyExcluded));
+                            continue;
                         }
-                        continue;
                     }
+                } else if !held && !books.contains_key(&name) && !excluded.contains_key(&name) {
+                    continue;
                 }
             }
             let origin_holders: &[String] = match holders_by_origin.get(&name.0) {

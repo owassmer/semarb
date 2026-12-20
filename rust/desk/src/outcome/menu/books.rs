@@ -21,7 +21,7 @@ pub struct BookIndex {
     by_key: BTreeMap<Key, BTreeSet<usize>>,
     full: BTreeMap<(u64, usize), Key>,
     pub(super) books: BTreeMap<Name, IndexedBook>,
-    slot_names: BTreeMap<usize, Name>,
+    slot_names: Vec<Option<Name>>,
     pub clocks: Arc<view::market::MarketClocks>,
 }
 
@@ -34,7 +34,7 @@ impl BookIndex {
     fn build(market: &Market, clocks: Arc<view::market::MarketClocks>) -> Self {
         let mut index = Self {
             books: BTreeMap::new(),
-            slot_names: BTreeMap::new(),
+            slot_names: Vec::with_capacity(market.cells().len()),
             by_key: BTreeMap::new(),
             full: BTreeMap::new(),
             clocks,
@@ -53,7 +53,9 @@ impl BookIndex {
     /// Withdraw a book, as a retired cell does.
     pub(super) fn remove(&mut self, slot: usize, name: &Name) {
         let Some(row) = self.books.remove(name) else { return };
-        self.slot_names.remove(&slot);
+        if let Some(entry) = self.slot_names.get_mut(slot) {
+            *entry = None;
+        }
         if let Some(old) = row.full_ns {
             self.full.remove(&(old, slot));
         }
@@ -98,7 +100,10 @@ impl BookIndex {
             self.full.insert((now, slot), name.1.clone());
         }
         self.by_key.entry(name.1.clone()).or_default().insert(slot);
-        self.slot_names.insert(slot, name.clone());
+        if slot >= self.slot_names.len() {
+            self.slot_names.resize(slot + 1, None);
+        }
+        self.slot_names[slot] = Some(name.clone());
         self.books.insert(
             name.clone(),
             IndexedBook {
@@ -192,12 +197,15 @@ impl BookIndex {
             .get(listing)
             .into_iter()
             .flatten()
-            .filter_map(|slot| self.slot_names.get(slot))
+            .filter_map(|&slot| self.slot_names.get(slot).and_then(Option::as_ref))
     }
 
     /// The cell of the book at `slot`.
     pub fn cell_at(&self, slot: usize) -> Option<&Arc<Cell>> {
-        self.slot_names.get(&slot).and_then(|name| self.cell(name))
+        self.slot_names
+            .get(slot)
+            .and_then(Option::as_ref)
+            .and_then(|name| self.cell(name))
     }
 }
 
