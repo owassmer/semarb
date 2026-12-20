@@ -11,7 +11,9 @@
 //! once the unit's CPUs allow it, and a placement the kernel undid (a change of the unit's CPUs
 //! resets every thread's set) is made again.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
+use std::collections::BTreeSet;
 
 /// A role: the start of a thread name, and the CPUs it runs on.
 #[derive(Clone, Debug, PartialEq, Eq)]

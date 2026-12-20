@@ -160,6 +160,7 @@ pub struct LatencyRegistry {
     next_watch: AtomicU64,
 }
 
+#[cfg(target_os = "linux")]
 struct Watched {
     origin: String,
     endpoint: String,
@@ -167,6 +168,9 @@ struct Watched {
     kernel_stamps: bool,
     socket: ShutdownHandle,
 }
+
+#[cfg(not(target_os = "linux"))]
+struct Watched;
 
 /// A connection being watched: while this is held, each latency report states the kernel's
 /// round-trip estimate for it.
@@ -221,16 +225,20 @@ impl LatencyRegistry {
         socket: ShutdownHandle,
     ) -> RouteWatch {
         let id = self.next_watch.fetch_add(1, Ordering::Relaxed);
-        self.watched.lock().expect("watched routes").insert(
-            id,
-            Watched {
-                origin: origin.to_owned(),
-                endpoint: endpoint.to_owned(),
-                stream_id,
-                kernel_stamps,
-                socket,
-            },
-        );
+        #[cfg(target_os = "linux")]
+        let entry = Watched {
+            origin: origin.to_owned(),
+            endpoint: endpoint.to_owned(),
+            stream_id,
+            kernel_stamps,
+            socket,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let entry = {
+            let _ = (endpoint, stream_id, kernel_stamps, socket);
+            Watched
+        };
+        self.watched.lock().expect("watched routes").insert(id, entry);
         let unseen = !self
             .reported_origins
             .lock()
@@ -251,43 +259,43 @@ impl LatencyRegistry {
     }
 
     /// One row per watched connection the kernel states a round trip for, as of now.
+    #[cfg(target_os = "linux")]
     fn sample_routes(&self) -> Vec<Value> {
         let mut rows = Vec::new();
-        #[cfg(target_os = "linux")]
-        {
-            let watched = self.watched.lock().expect("watched routes");
-            let mut reported = self
-                .reported_origins
-                .lock()
-                .expect("reported route origins");
-            for entry in watched.values() {
-                // A connection that closed since it was watched has no round trip to state.
-                if let Ok(seen) = wire::tcp::round_trip(&entry.socket) {
-                    reported.insert(entry.origin.clone());
-                    rows.push(json!({
-                        "kind": "tcp_rtt",
-                        "origin": entry.origin,
-                        "endpoint": entry.endpoint,
-                        "stream_id": entry.stream_id,
-                        "kernel_stamps": entry.kernel_stamps,
-                        "sampled_ns": tape::clock::now().monotonic_ns,
-                        "rtt_ns": seen.smoothed_ns,
-                        "rttvar_ns": seen.variation_ns,
-                        "min_rtt_ns": seen.least_ns,
-                    }));
-                }
+        let watched = self.watched.lock().expect("watched routes");
+        let mut reported = self
+            .reported_origins
+            .lock()
+            .expect("reported route origins");
+        for entry in watched.values() {
+            // A connection that closed since it was watched has no round trip to state.
+            if let Ok(seen) = wire::tcp::round_trip(&entry.socket) {
+                reported.insert(entry.origin.clone());
+                rows.push(json!({
+                    "kind": "tcp_rtt",
+                    "origin": entry.origin,
+                    "endpoint": entry.endpoint,
+                    "stream_id": entry.stream_id,
+                    "kernel_stamps": entry.kernel_stamps,
+                    "sampled_ns": tape::clock::now().monotonic_ns,
+                    "rtt_ns": seen.smoothed_ns,
+                    "rttvar_ns": seen.variation_ns,
+                    "min_rtt_ns": seen.least_ns,
+                }));
             }
-            let still_unreported = watched
-                .values()
-                .any(|entry| !reported.contains(&entry.origin));
-            self.pending_initial_route
-                .store(still_unreported, Ordering::Release);
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            self.pending_initial_route.store(false, Ordering::Release);
-        }
+        let still_unreported = watched
+            .values()
+            .any(|entry| !reported.contains(&entry.origin));
+        self.pending_initial_route
+            .store(still_unreported, Ordering::Release);
         rows
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn sample_routes(&self) -> Vec<Value> {
+        self.pending_initial_route.store(false, Ordering::Release);
+        Vec::new()
     }
 
     /// Record one sample directly by `(origin, path)`.

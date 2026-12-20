@@ -160,32 +160,13 @@ pub fn tune_order_socket(
     })
 }
 
-/// Non-Linux fallback: enables `TCP_NODELAY` (`TCP_QUICKACK` and `SO_BUSY_POLL` are Linux-only).
+/// Non-Linux platform tuning: enables `TCP_NODELAY` (`TCP_QUICKACK` and `SO_BUSY_POLL` are Linux-only).
 #[cfg(not(target_os = "linux"))]
 pub fn tune_order_socket(
     socket: &impl std::os::fd::AsFd,
     _busy_poll_us: u32,
 ) -> std::io::Result<OrderSocketTuning> {
-    use std::io;
-    use std::os::fd::AsRawFd;
-
-    let fd = socket.as_fd().as_raw_fd();
-    let int_len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
-        .expect("c_int fits socklen_t");
-    let on: libc::c_int = 1;
-    // SAFETY: `on` is a valid readable `c_int` of length `int_len`.
-    if unsafe {
-        libc::setsockopt(
-            fd,
-            libc::IPPROTO_TCP,
-            libc::TCP_NODELAY,
-            std::ptr::from_ref(&on).cast(),
-            int_len,
-        )
-    } != 0
-    {
-        return Err(io::Error::last_os_error());
-    }
+    rustix::net::sockopt::set_tcp_nodelay(socket, true).map_err(std::io::Error::from)?;
     Ok(OrderSocketTuning {
         nodelay: true,
         quickack: false,
