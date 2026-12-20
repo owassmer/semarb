@@ -3364,6 +3364,47 @@ impl CredalEGraph {
         let mut certified_factors = Vec::new();
         let mut credal_factors = Vec::new();
         for (root, members) in &on {
+            if members.len() == 1 {
+                // Single-claim certified unary `SemanticWall`s (e.g. venue-declared non-negative
+                // underlying domain) lower directly into `out.factors` (`Γ`) whenever they
+                // strictly eliminate at least one impossible payout outcome, flowing straight into
+                // `WorldDomain::compile` through the single canonical factor path.
+                let Some((preds, auths)) = certified_unary.get(root) else {
+                    continue;
+                };
+                let idx = members[0];
+                if !out.claims[idx]
+                    .basis
+                    .as_ref()
+                    .is_some_and(WallAuthority::certified)
+                {
+                    continue;
+                }
+                let mut wall_auths = bases(members, Vec::new());
+                for a in auths {
+                    if !wall_auths.contains(a) {
+                        wall_auths.push(a.clone());
+                    }
+                }
+                if !wall_auths.iter().all(WallAuthority::certified) {
+                    continue;
+                }
+                if let (Ok(unwalled), Ok(walled)) = (
+                    single_claim_wall_outcomes(&out.claims[idx], &[])?,
+                    single_claim_wall_outcomes(&out.claims[idx], preds)?,
+                ) {
+                    if !walled.is_empty() && walled.len() < unwalled.len() {
+                        certified_factors.push(JointFactor {
+                            declared_by: None,
+                            claims: vec![out.claims[idx].claim.clone()],
+                            observation: None,
+                            allowed: Allowed::Rows(walled.into_iter().map(|o| vec![o]).collect()),
+                            authorities: wall_auths,
+                        });
+                    }
+                }
+                continue;
+            }
             // classified(wire_fact): a joint factor couples two claims at least
             if members.len() < 2 {
                 continue;
