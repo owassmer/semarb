@@ -45,6 +45,10 @@ const MAX_SETTLED_BANK_PER_REGISTRY: usize = 256;
 const HIDDEN_DIM: usize = 768;
 // classified(wire_fact): DeBERTa-v3-base encoder window size (tokens per dense-embedding chunk)
 const EMBED_CHUNK_TOKENS: usize = 512;
+// classified(measured_machine): option batch size for multi-program weighing so 20+ alternatives never overflow the 512-token schema header
+const WEIGH_OPTION_BATCH: usize = 4;
+// classified(measured_machine): byte bound per alternative description so schema header stays compact inside 512 tokens
+const MAX_OPTION_DESC_BYTES: usize = 140;
 // classified(wire_fact): decimal precision scaling for canonical relation schema
 const CANONICAL_RELATIONS: [[&str; 3]; 4] = [
     ["economic indicator", "measured over", "time period"],
@@ -871,6 +875,9 @@ impl LiveNativeReader {
                 }
                 append_binding_target_shared(&edge.target, bodies, &mut summary);
             }
+            if summary.len() > MAX_OPTION_DESC_BYTES {
+                summary.truncate(summary.floor_char_boundary(MAX_OPTION_DESC_BYTES));
+            }
             descs.push(summary);
         }
         let option_refs: Vec<(&str, Option<&str>)> = labels
@@ -878,12 +885,19 @@ impl LiveNativeReader {
             .zip(&descs)
             .map(|(l, d)| (l.as_str(), (!d.is_empty()).then_some(d.as_str())))
             .collect();
-        let scored = self.classify_chunked_interruptible(
-            &context,
-            "payout program reading",
-            &option_refs,
-            abort,
-        )?;
+        // Score options in bounded batches of `WEIGH_OPTION_BATCH` (exact because `classify::Head`
+        // scores each `[L]` choice token independently against context) so claims with 20+
+        // competing candidate programs never overflow the 512-token schema header.
+        let mut scored: Vec<(String, f32)> = Vec::with_capacity(option_refs.len());
+        for batch in option_refs.chunks(WEIGH_OPTION_BATCH) {
+            let part = self.classify_chunked_interruptible(
+                &context,
+                "payout program reading",
+                batch,
+                abort,
+            )?;
+            scored.extend(part);
+        }
         let mut max_logit = f32::NEG_INFINITY;
         for &(_, v) in &scored {
             if !v.is_finite() {
@@ -1199,20 +1213,36 @@ impl WorkQueue {
                 .pop_front()
                 .map(|(digest, text)| LiveReadJob::Inline { digest, text }),
             _ => {
+                // Only prioritize `settled_by_registry` when at least 2 distinct registries hold
+                // settled markets (cross-venue calibration requires >= 2 registries; otherwise
+                // 1-registry settled Kalshi markets would starve 2-registry active Kalshi<->PMUS).
+                // classified(wire_fact): cross-venue calibration requires at least two distinct registries
+                if self.settled_by_registry.len() >= 2 {
+                    if let Some((claim, text)) = Self::pop_round_robin(
+                        &mut self.settled_by_registry,
+                        &mut self.settled_cursor,
+                    ) {
+                        return Some(LiveReadJob::IndexListing {
+                            claim,
+                            text,
+                            settled: true,
+                        });
+                    }
+                }
                 if let Some((claim, text)) =
-                    Self::pop_round_robin(&mut self.settled_by_registry, &mut self.settled_cursor)
+                    Self::pop_round_robin(&mut self.active_by_registry, &mut self.active_cursor)
                 {
                     return Some(LiveReadJob::IndexListing {
                         claim,
                         text,
-                        settled: true,
+                        settled: false,
                     });
                 }
-                Self::pop_round_robin(&mut self.active_by_registry, &mut self.active_cursor).map(
+                Self::pop_round_robin(&mut self.settled_by_registry, &mut self.settled_cursor).map(
                     |(claim, text)| LiveReadJob::IndexListing {
                         claim,
                         text,
-                        settled: false,
+                        settled: true,
                     },
                 )
             }
@@ -1349,7 +1379,16 @@ impl AsyncLiveReader {
                                         .inner
                                         .lock()
                                         .expect("live reader queue poisoned");
-                                    let popped = guard.docs.pop_front();
+                                    // Shortest-PDF-first within Lane 0 so 1-3 page rulebooks
+                                    // finish immediately (`docs_completed > 0`) instead of
+                                    // waiting behind a 100-page omnibus PDF.
+                                    let popped = guard
+                                        .docs
+                                        .iter()
+                                        .enumerate()
+                                        .min_by_key(|(_, (_, pages))| pages.len())
+                                        .map(|(idx, _)| idx)
+                                        .and_then(|idx| guard.docs.remove(idx));
                                     guard.has_active_doc = popped.is_some();
                                     popped
                                 };
@@ -1880,6 +1919,14 @@ mod tests {
             "PMUS settled 0".to_owned(),
             true,
         );
+        q.push_listing(
+            ClaimKey {
+                registry: "kalshi/market".to_owned(),
+                code: "K-SETTLED".to_owned(),
+            },
+            "Kalshi settled 0".to_owned(),
+            true,
+        );
         q.docs.push_back((
             [7u8; 32],
             vec![(1, "layer1".to_owned(), Arc::from("unseen pdf page 1"))],
@@ -1889,8 +1936,7 @@ mod tests {
             .push_back(("w-0".to_owned(), BTreeMap::new(), Vec::new()));
 
         // Fair multi-lane round-robin: DocumentStep (1 page) -> WeighPrograms -> Inline ->
-        // CrossVenue (settled first), so 50-page PDFs, 14k weighs, or 12k inlines never starve
-        // cross-venue discovery.
+        // CrossVenue (2-registry settled first, then active round-robin across registries).
         assert!(matches!(q.pop_next(), Some(LiveReadJob::DocumentStep)));
         // Simulate worker consuming the 1-page doc before next cycle.
         let _ = q.docs.pop_front();
@@ -1899,15 +1945,26 @@ mod tests {
             Some(LiveReadJob::WeighPrograms { .. })
         ));
         assert!(matches!(q.pop_next(), Some(LiveReadJob::Inline { .. })));
+        // Both settled registries present -> pops Kalshi settled, then PMUS settled.
         assert!(matches!(
             q.pop_next(),
             Some(LiveReadJob::IndexListing { settled: true, .. })
         ));
-        // Active listings alternate across registries (Kalshi then PMUS, zero starvation!).
-        let Some(LiveReadJob::IndexListing { claim: c1, .. }) = q.pop_next() else {
-            panic!("expected first active listing");
+        // Now only 1 settled registry remains -> must NOT starve 2-registry active Kalshi<->PMUS!
+        let Some(LiveReadJob::IndexListing {
+            claim: c1,
+            settled: false,
+            ..
+        }) = q.pop_next()
+        else {
+            panic!("expected first active listing when settled_by_registry.len() < 2");
         };
-        let Some(LiveReadJob::IndexListing { claim: c2, .. }) = q.pop_next() else {
+        let Some(LiveReadJob::IndexListing {
+            claim: c2,
+            settled: false,
+            ..
+        }) = q.pop_next()
+        else {
             panic!("expected second active listing");
         };
         assert_ne!(
