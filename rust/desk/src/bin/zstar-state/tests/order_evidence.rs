@@ -1,10 +1,7 @@
 //! Recorded declarations, price ladder and settlements. The depth path is
 //! a counterfactual intervention on each declared ticker, never an own fill.
 use super::*;
-use desk::outcome::forecast::{
-    reader::{Reader, Replay},
-    Basis, Publication,
-};
+use desk::outcome::forecast::{reader::Ledger, Basis, Publication};
 use std::io::Read;
 
 type Test<T> = Result<T, Box<dyn std::error::Error>>;
@@ -149,15 +146,12 @@ fn publications(bytes: &[u8]) -> Test<Vec<Publication>> {
     Ok(result)
 }
 
-/// Consume the actual mixed scalar and joint spool through the reader
-/// used by decide. The comparison is against each exclusive decision
-/// frontier, including those with an outcome and no new question.
-fn consume(tape: &Path, spool: PathBuf, rows: &[Publication]) -> Test<()> {
-    let mut reader = Reader::open(tape, spool, None)?;
-    let mut replay = Replay::open(tape)?;
-    let first = rows.first().ok_or("no issues")?.evidence();
-    assert!(reader.poll(first)?.citation.is_none());
+/// Consume the emitted joint `Publication` stream directly through the in-memory `Ledger`
+/// against each exclusive frontier, verifying exact causal cut rejection and census counts.
+fn consume(tape: &Path, rows: &[Publication]) -> Test<()> {
+    let mut ledger = Ledger::in_memory(desk::source_epoch(tape)?);
     let mut counts = [0u64; 4];
+    let mut batch = Vec::new();
     for (i, row) in rows.iter().enumerate() {
         let k = match row {
             Publication::Issue(_) => 0,
@@ -166,6 +160,7 @@ fn consume(tape: &Path, spool: PathBuf, rows: &[Publication]) -> Test<()> {
             Publication::Invalidate { .. } | Publication::Retract { .. } => 3,
         };
         counts[k] += 1;
+        batch.push(row.clone());
         if rows
             .get(i + 1)
             .is_some_and(|next| next.evidence() == row.evidence())
@@ -173,7 +168,10 @@ fn consume(tape: &Path, spool: PathBuf, rows: &[Publication]) -> Test<()> {
             continue;
         }
         let cut = row.evidence() + 1;
-        let cited = reader.poll(cut)?.citation.ok_or("no decision citation")?;
+        // Applying at `cut - 1` (not strictly after evidence) must fail closed.
+        assert!(ledger.apply_direct(cut - 1, batch.clone()).is_err());
+        ledger.apply_direct(cut, std::mem::take(&mut batch))?;
+        let cited = ledger.citation().ok_or("no decision citation")?;
         let history = serde_json::to_value(cited)?;
         for (field, n) in ["questions", "outcomes", "censored", "withdrawals"]
             .into_iter()
@@ -181,15 +179,6 @@ fn consume(tape: &Path, spool: PathBuf, rows: &[Publication]) -> Test<()> {
         {
             assert_eq!(history[field], n, "{field} count at {cut}");
         }
-        let record = serde_json::json!({"zstar":{"history":history}});
-        assert!(replay.restore(&record, cut - 1).is_err());
-        assert!(
-            replay
-                .restore(&record, cut)?
-                .ok_or("missing restored history")?
-                .citation
-                == Some(cited)
-        );
     }
     Ok(())
 }
@@ -288,7 +277,7 @@ fn compare_order_paths(dispute: Option<Conflict>) -> Test<()> {
             .values()
             .any(|score| score.get("fill").is_some()));
     }
-    consume(&tape, root.join("serve.reads"), &baseline)?;
+    consume(&tape, &baseline)?;
     // Verify in-process `DirectZStar` over ONE canonical `intake::Fold` produces bit-identical
     // `Publication` rows, `Citation` counts, retractions, and model invalidation compared to
     // offline `serve` — with zero duplicate `View`, zero SHM ring, and zero spool file.

@@ -221,7 +221,11 @@ impl PreparedCut {
             )
             .for_origins(island.origins.clone());
 
-            let valid = OrderRef::validity(active_zstar.iter().map(|b| (&b.order, b.until)));
+            let valid = OrderRef::validity(
+                active_zstar
+                    .iter()
+                    .flat_map(|b| b.orders.iter().map(move |order| (order, b.until))),
+            );
             let forecast_until = |col: &Column| col.unit.iter().filter_map(&valid).min();
             let sleeve_of = |col: &Column| -> Sleeve {
                 if forecast_until(col).is_some() {
@@ -715,9 +719,14 @@ impl IslandTracker {
     fn diff_zstar(&mut self, zstar: &[Arc<Bound>], dirty: &mut BTreeSet<String>) {
         let mut next: BTreeMap<String, Vec<Arc<Bound>>> = BTreeMap::new();
         for bound in zstar {
-            next.entry(bound.order.origin.clone())
-                .or_default()
-                .push(Arc::clone(bound));
+            let mut seen_origins = BTreeSet::new();
+            for order in &bound.orders {
+                if seen_origins.insert(order.origin.as_str()) {
+                    next.entry(order.origin.clone())
+                        .or_default()
+                        .push(Arc::clone(bound));
+                }
+            }
         }
         for (origin, bounds) in &next {
             let same = self.zstar_by_origin.get(origin).is_some_and(|prior| {

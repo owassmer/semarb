@@ -341,6 +341,12 @@ impl Trainer {
                 ),
             },
             None => {
+                if obs.tape != [0; 32] {
+                    return Err(
+                        "trained checkpoint lacks trained_tape identity for real-tape observation"
+                            .into(),
+                    );
+                }
                 if through >= obs.cut {
                     return Err(
                         "read requires weights trained on strictly earlier evidence, or on none"

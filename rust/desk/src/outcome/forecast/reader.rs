@@ -1,10 +1,12 @@
-//! Optional native forecasts. The receipt frontier is exclusive. Rows at
-//! a future frontier wait for it even when another writer's earlier row
-//! arrives later. Each decision cites the exact prefix it actually used.
+//! In-memory calibrated joint order evidence ledger (`Ledger`, `Bound`, `Snapshot`, `Citation`).
+//!
+//! Feeds `DirectZStar` and `AsyncDirectZStar` over ONE canonical [`view::Folded`] with zero
+//! spool-file tailers, zero single-leg compatibility shims, and one unified arbitrary-arity
+//! (`K >= 1`) authorization and calibration path.
 use crate::outcome::{
     credal::{CredalSet, OrderRef},
     forecast::{
-        calibration::{Calibration, Design, Stratum},
+        calibration::{Calibration, Design, MultiStratum, Stratum},
         Digest, Disputes, Issue, Publication,
     },
 };
@@ -13,116 +15,64 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
-    io::{BufReader, Read, Seek, SeekFrom},
-    os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
     sync::Arc,
 };
 use tape::blob::BlobStore;
 
 type Id = (Digest, u64);
+
 fn reason(e: impl std::fmt::Display) -> String {
     format!("joint order evidence: {e}")
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Batch {
+#[derive(Serialize)]
+struct DirectCommitment<'a> {
     tape: Digest,
     previous: Option<Digest>,
     design: Option<Digest>,
     through: u64,
     end: u64,
     source: Digest,
-    records: Vec<Publication>,
+    records: &'a [Publication],
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Citation {
-    head: Digest,
-    through: u64,
-    end: u64,
-    questions: u64,
-    outcomes: u64,
-    censored: u64,
-    withdrawals: u64,
+    pub head: Digest,
+    pub through: u64,
+    pub end: u64,
+    pub questions: u64,
+    pub outcomes: u64,
+    pub censored: u64,
+    pub withdrawals: u64,
 }
 
+/// One calibrated single- or multi-leg joint order bound active on ONE canonical [`view::Folded`].
 pub struct Bound {
-    pub order: OrderRef,
+    pub orders: Vec<OrderRef>,
     pub constraints: CredalSet,
     pub until: u64,
     issued: u64,
     receipt: u64,
-    book: u64,
-    stratum: Stratum,
+    books: Vec<u64>,
+    strata: MultiStratum,
     support: Arc<BTreeSet<view::Key>>,
     ordinal: u64,
     model_weights: Digest,
+    leg_ids: Vec<Id>,
 }
 
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub citation: Option<Citation>,
-    // Polling a quiet publication shares one immutable index, including
-    // when a custody-only cut moves while no order evidence changed.
     active: Arc<[Arc<Bound>]>,
     trained_through: Option<u64>,
 }
 
 impl Snapshot {
-    /// The decision fold may have already consumed a withdrawal whose
-    /// asynchronous forecast publication has not reached this snapshot.
-    fn supported<'a>(&'a self, disputes: &'a Disputes) -> impl Iterator<Item = &'a Arc<Bound>> {
-        let invalid = self
-            .trained_through
-            .is_some_and(|cut| disputes.affects(cut));
-        let active = if invalid { &[] } else { &self.active[..] };
-        active
-            .iter()
-            .filter(move |bound| !disputes.disputed(&bound.support))
-    }
-
-    /// Changes of time alone can add or remove a matching order law.
-    /// Return the earliest monotonic crossing with this valuation's reads.
-    pub fn applicable(
-        &self,
-        snapshot: &crate::outcome::menu::PricingSnapshot,
-        now: u64,
-        disputes: &Disputes,
-    ) -> (Vec<Arc<Bound>>, Option<u64>) {
-        let mut next: Option<u64> = None;
-        let mut ready = Vec::new();
-        for bound in self.supported(disputes) {
-            if bound.receipt >= snapshot.cut || now >= bound.until {
-                continue;
-            }
-            let subject = &bound.order;
-            let name = (subject.origin.clone(), subject.listing.clone());
-            if snapshot.payout_fixed(&name)
-                || snapshot.index.cell(&name)
-                    .and_then(|cell| cell.book.as_ref())
-                    .is_none_or(|b| b.cut != bound.book)
-            {
-                continue;
-            }
-            let crossing = if now < bound.issued {
-                bound.issued
-            } else {
-                ready.push(Arc::clone(bound));
-                bound.until
-            };
-            if next.is_none_or(|known| crossing < known) {
-                next = Some(crossing);
-            }
-        }
-        (ready, next)
-    }
-
-    /// Return all currently active, non-disputed, unfixed, book-matched, time-valid bounds
-    /// directly against ONE canonical [`view::Folded`] at exclusive `cut`.
+    /// Return all currently active, non-disputed, unfixed, all-leg book-matched, time-valid
+    /// bounds directly against ONE canonical [`view::Folded`] at exclusive `cut`.
     pub fn active_bounds(
         &self,
         folded: &view::Folded,
@@ -161,21 +111,23 @@ fn filter_active_bounds<'a>(
         {
             continue;
         }
-        let listing = Agreement::of(Scoped::of(
-            &bound.order.listing.0,
-            &bound.order.listing.1,
-        ));
-        if folded.view.payout_fix(&listing).is_some() {
-            continue;
-        }
-        let book_matches = match folded.market.book(&bound.order.origin, &listing) {
-            Some(b) => b.cut == bound.book,
-            None => folded
-                .market
-                .top(&bound.order.origin, &listing)
-                .is_some_and(|t| t.cut == bound.book),
-        };
-        if !book_matches {
+        let all_fresh = bound.orders.iter().zip(&bound.books).all(|(order_ref, &book)| {
+            let listing = Agreement::of(Scoped::of(
+                &order_ref.listing.0,
+                &order_ref.listing.1,
+            ));
+            if folded.view.payout_fix(&listing).is_some() {
+                return false;
+            }
+            match folded.market.book(&order_ref.origin, &listing) {
+                Some(b) => b.cut == book,
+                None => folded
+                    .market
+                    .top(&order_ref.origin, &listing)
+                    .is_some_and(|t| t.cut == book),
+            }
+        });
+        if !all_fresh {
             continue;
         }
         ready.push(Arc::clone(bound));
@@ -183,7 +135,7 @@ fn filter_active_bounds<'a>(
     ready
 }
 
-type Target = (String, view::Key, bool, bool, bool, String, String);
+type Target = Vec<(String, view::Key, bool, bool, bool, String, String)>;
 
 struct Question {
     issued: u64,
@@ -197,43 +149,13 @@ struct Notice {
     ids: BTreeSet<Id>,
 }
 
-/// Either a single authorized `Design` object (legacy compatible) or a multi-scope array of
-/// `Design`s covering arbitrary origins, execution bases (`Displayed`, `TradedThrough`), and
-/// horizons simultaneously under exact union-bound `share(risk_rank)` allocation.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum DesignPayload {
-    One(Box<Design>),
-    Many(Vec<Design>),
-}
-
-/// Parse a `--zstar-design` JSON payload accepting either a single `Design` object or a
-/// non-empty multi-scope JSON array `[Design, ...]`.
+/// Parse a canonical `--zstar-design` JSON array (`[Design, ...]`), refusing empty arrays.
 pub fn parse_designs(bytes: &[u8]) -> Result<Vec<Design>, String> {
-    let payload: DesignPayload = serde_json::from_slice(bytes).map_err(reason)?;
-    let list = match payload {
-        DesignPayload::One(d) => vec![*d],
-        DesignPayload::Many(v) => v,
-    };
+    let list: Vec<Design> = serde_json::from_slice(bytes).map_err(reason)?;
     if list.is_empty() {
         return Err("empty order transport design list".into());
     }
     Ok(list)
-}
-
-pub(crate) struct Ledger {
-    tape: Digest,
-    store: BlobStore,
-    designs: Option<(Digest, Vec<Design>)>,
-    calibration: Calibration,
-    citation: Option<Citation>,
-    active: BTreeMap<Id, Arc<Bound>>,
-    latest: BTreeMap<Target, Id>,
-    issued: BTreeMap<Id, Question>,
-    resolved: BTreeMap<Digest, Notice>,
-    withdrawn: BTreeSet<Digest>,
-    invalid_models: BTreeSet<Digest>,
-    dependents: BTreeMap<Stratum, BTreeSet<(u64, Id)>>,
 }
 
 fn validate_designs(tape: Digest, blobs: &BlobStore, list: &[Design]) -> Result<(), String> {
@@ -265,15 +187,31 @@ fn validate_designs(tape: Digest, blobs: &BlobStore, list: &[Design]) -> Result<
     Ok(())
 }
 
+/// In-memory causal calibration and active-bound ledger over ONE canonical [`view::Folded`].
+pub struct Ledger {
+    tape: Digest,
+    designs: Option<(Digest, Vec<Design>)>,
+    calibration: Calibration,
+    citation: Option<Citation>,
+    active: BTreeMap<Id, Arc<Bound>>,
+    leg_to_bound: BTreeMap<Id, Id>,
+    latest: BTreeMap<Target, Id>,
+    issued: BTreeMap<Id, Question>,
+    resolved: BTreeMap<Digest, Notice>,
+    withdrawn: BTreeSet<Digest>,
+    invalid_models: BTreeSet<Digest>,
+    dependents: BTreeMap<MultiStratum, BTreeSet<(u64, Id)>>,
+}
+
 impl Ledger {
-    pub(crate) fn in_memory(tape: Digest, store: BlobStore) -> Self {
+    pub fn in_memory(tape: Digest) -> Self {
         Self {
             tape,
-            store,
             designs: None,
             calibration: Calibration::default(),
             citation: None,
             active: BTreeMap::new(),
+            leg_to_bound: BTreeMap::new(),
             latest: BTreeMap::new(),
             issued: BTreeMap::new(),
             resolved: BTreeMap::new(),
@@ -283,14 +221,7 @@ impl Ledger {
         }
     }
 
-    fn new(tape: &Path) -> Result<Self, String> {
-        Ok(Self::in_memory(
-            crate::source_epoch(tape)?,
-            BlobStore::new(tape.join("joint-order-evidence")),
-        ))
-    }
-
-    pub(crate) fn authorize_designs(
+    pub fn authorize_designs(
         &mut self,
         blobs: &BlobStore,
         list: Vec<Design>,
@@ -302,24 +233,20 @@ impl Ledger {
         Ok(id)
     }
 
-    fn authorize(&mut self, tape: &Path, id: Digest, bytes: &[u8]) -> Result<(), String> {
-        let list = parse_designs(bytes)?;
-        let blobs = BlobStore::for_tape_dir(tape);
-        validate_designs(self.tape, &blobs, &list)?;
-        self.designs = Some((id, list));
-        Ok(())
-    }
-
-    /// Apply one step's emitted `Publication` rows directly in memory (zero spool file, zero
-    /// disk writes per step) while enforcing the exact same causal, calibration, and dispute
-    /// invariants as the persistent spool ledger.
-    pub(crate) fn apply_direct(
+    /// Apply one step's emitted `Publication` rows directly in memory while enforcing exact
+    /// causal, calibration, and dispute invariants.
+    pub fn apply_direct(
         &mut self,
         through: u64,
         records: Vec<Publication>,
     ) -> Result<(), String> {
         if records.is_empty() {
             return Ok(());
+        }
+        if records.iter().any(|r| r.evidence() >= through)
+            || self.citation.is_some_and(|c| c.through > through)
+        {
+            return Err("unlinked or foreign joint evidence history".into());
         }
         let count = u64::try_from(records.len()).map_err(|_| "direct batch overflow")?;
         let end = match self.citation {
@@ -331,20 +258,20 @@ impl Ledger {
         };
         let payload = serde_json::to_vec(&records).map_err(reason)?;
         let source: Digest = Sha256::digest(&payload).into();
-        let batch = Batch {
+        let commitment = DirectCommitment {
             tape: self.tape,
             previous: self.citation.map(|c| c.head),
             design: self.designs.as_ref().map(|d| d.0),
             through,
             end,
             source,
-            records,
+            records: &records,
         };
-        let head: Digest = Sha256::digest(serde_json::to_vec(&batch).map_err(reason)?).into();
-        self.record(head, batch)
+        let head: Digest = Sha256::digest(serde_json::to_vec(&commitment).map_err(reason)?).into();
+        self.record(head, through, end, records)
     }
 
-    pub(crate) fn citation(&self) -> Option<Citation> {
+    pub fn citation(&self) -> Option<Citation> {
         self.citation
     }
 
@@ -368,9 +295,9 @@ impl Ledger {
         })
     }
 
-    /// Return all currently active, non-disputed, unfixed, book-matched, time-valid bounds
-    /// directly against ONE canonical [`view::Folded`] at exclusive `cut`.
-    pub(crate) fn active_bounds(
+    /// Return all currently active, non-disputed, unfixed, all-leg book-matched, time-valid
+    /// bounds directly against ONE canonical [`view::Folded`] at exclusive `cut`.
+    pub fn active_bounds(
         &self,
         folded: &view::Folded,
         cut: u64,
@@ -387,31 +314,32 @@ impl Ledger {
         )
     }
 
-    fn design_for(&self, issue: &Issue) -> Option<&Design> {
-        let ([subject], Some((_, list))) = (issue.orders.as_slice(), &self.designs) else {
+    fn designs_for(&self, issue: &Issue) -> Option<Vec<Design>> {
+        let (_, list) = self.designs.as_ref()?;
+        if issue.orders.is_empty() {
             return None;
-        };
-        list.iter().find(|d| d.covers(issue, subject))
+        }
+        let mut matched = Vec::with_capacity(issue.orders.len());
+        for subject in &issue.orders {
+            let plan = list.iter().find(|d| d.covers(issue, subject))?;
+            matched.push(plan.clone());
+        }
+        Some(matched)
     }
 
-    fn record(&mut self, head: Digest, batch: Batch) -> Result<(), String> {
-        if batch.tape != self.tape
-            || batch.design != self.designs.as_ref().map(|d| d.0)
-            || batch.previous != self.citation.map(|c| c.head)
-            || batch.records.is_empty()
-            || batch.records.iter().any(|r| r.evidence() >= batch.through)
-            || self
-                .citation
-                .is_some_and(|c| c.through > batch.through || c.end > batch.end)
-        {
-            return Err("unlinked or foreign joint evidence history".into());
-        }
+    fn record(
+        &mut self,
+        head: Digest,
+        through: u64,
+        end: u64,
+        records: Vec<Publication>,
+    ) -> Result<(), String> {
         let mut citation = match self.citation {
             Some(c) => c,
             None => Citation {
                 head,
-                through: batch.through,
-                end: batch.end,
+                through,
+                end,
                 questions: 0,
                 outcomes: 0,
                 censored: 0,
@@ -419,9 +347,9 @@ impl Ledger {
             },
         };
         citation.head = head;
-        citation.through = batch.through;
-        citation.end = batch.end;
-        for row in batch.records {
+        citation.through = through;
+        citation.end = end;
+        for row in records {
             let ordinal =
                 citation.questions + citation.outcomes + citation.censored + citation.withdrawals;
             match &row {
@@ -439,8 +367,13 @@ impl Ledger {
                     if (!same_tape && !cross_tape_causal) || issue.chain == [0; 32] {
                         return Err("joint read belongs to another recording".into());
                     }
-                    let design = self.design_for(issue).cloned();
-                    let read = self.calibration.issue(design.as_ref(), issue)?;
+                    let designs = self.designs_for(issue);
+                    let plan_refs: Vec<&Design> = designs
+                        .as_ref()
+                        .into_iter()
+                        .flat_map(|v| v.iter())
+                        .collect();
+                    let read = self.calibration.issue(&plan_refs, issue)?;
                     citation.questions += 1;
                     for order in &issue.orders {
                         if order.book > issue.evidence
@@ -460,20 +393,29 @@ impl Ledger {
                             return Err("duplicate order read or future depth".into());
                         }
                     }
-                    let ([subject], Some(design)) = (issue.orders.as_slice(), design) else {
+                    let Some(designs) = designs else {
                         continue;
                     };
-                    let max_age_ns = design.max_age_ns;
-                    let id = (subject.action_id, subject.horizon_ns);
-                    let target = (
-                        subject.origin.clone(),
-                        subject.listing.clone(),
-                        subject.buy,
-                        subject.immediate,
-                        subject.post_only,
-                        subject.limit.clone(),
-                        subject.quantity.clone(),
-                    );
+                    let Some(max_age_ns) = designs.iter().map(|d| d.max_age_ns).min() else {
+                        continue;
+                    };
+                    let first = &issue.orders[0];
+                    let id = (first.action_id, first.horizon_ns);
+                    let target: Target = issue
+                        .orders
+                        .iter()
+                        .map(|s| {
+                            (
+                                s.origin.clone(),
+                                s.listing.clone(),
+                                s.buy,
+                                s.immediate,
+                                s.post_only,
+                                s.limit.clone(),
+                                s.quantity.clone(),
+                            )
+                        })
+                        .collect();
                     if let Some(&prior) = self.latest.get(&target) {
                         if self.issued[&prior].issued > issue.evidence {
                             continue;
@@ -484,27 +426,38 @@ impl Ledger {
                     let constraints =
                         CredalSet::from_reads(std::slice::from_ref(&read), issue.evidence)?;
                     if !constraints.laws.is_empty() {
-                        let stratum = Stratum::from(subject);
+                        let strata: MultiStratum =
+                            issue.orders.iter().map(Stratum::from).collect();
+                        let support = self.calibration.support(&strata)?;
+                        let leg_ids: Vec<Id> = issue
+                            .orders
+                            .iter()
+                            .map(|s| (s.action_id, s.horizon_ns))
+                            .collect();
+                        for &leg_id in &leg_ids {
+                            self.leg_to_bound.insert(leg_id, id);
+                        }
                         self.dependents
-                            .entry(stratum.clone())
+                            .entry(strata.clone())
                             .or_default()
                             .insert((ordinal, id));
                         self.active.insert(
                             id,
                             Arc::new(Bound {
-                                support: self.calibration.support(&stratum)?,
-                                stratum,
+                                support,
+                                strata,
                                 ordinal,
-                                order: read.orders[0].clone(),
+                                orders: read.orders,
                                 constraints,
                                 issued: issue.monotonic_ns,
                                 receipt: issue.evidence,
-                                book: subject.book,
+                                books: issue.orders.iter().map(|s| s.book).collect(),
                                 until: issue
                                     .monotonic_ns
                                     .checked_add(max_age_ns)
                                     .ok_or("forecast validity overflow")?,
                                 model_weights: issue.model.weights_sha256,
+                                leg_ids,
                             }),
                         );
                     }
@@ -603,7 +556,11 @@ impl Ledger {
                     for key in self.calibration.affected(settlement) {
                         if let Some(index) = self.dependents.get_mut(&key) {
                             for (_, id) in index.split_off(&(notice.ordinal, ([0; 32], 0))) {
-                                self.active.remove(&id);
+                                if let Some(bound) = self.active.remove(&id) {
+                                    for leg_id in &bound.leg_ids {
+                                        self.leg_to_bound.remove(leg_id);
+                                    }
+                                }
                             }
                         }
                     }
@@ -636,260 +593,26 @@ impl Ledger {
     }
 
     fn remove(&mut self, id: Id) {
-        if let Some(bound) = self.active.remove(&id) {
-            if let Some(index) = self.dependents.get_mut(&bound.stratum) {
-                index.remove(&(bound.ordinal, id));
+        let bound_id = match self.leg_to_bound.get(&id) {
+            Some(&parent) => parent,
+            None => id,
+        };
+        if let Some(bound) = self.active.remove(&bound_id) {
+            for leg_id in &bound.leg_ids {
+                self.leg_to_bound.remove(leg_id);
+            }
+            if let Some(index) = self.dependents.get_mut(&bound.strata) {
+                index.remove(&(bound.ordinal, bound_id));
             }
         }
     }
 
-    pub(crate) fn snapshot(&self) -> Snapshot {
+    pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             citation: self.citation,
             active: self.active.values().cloned().collect(),
             trained_through: self.trained_through(),
         }
-    }
-}
-
-pub struct Reader {
-    input: BufReader<File>,
-    path: PathBuf,
-    offset: u64,
-    source: Sha256,
-    future: BTreeMap<(u64, u64), Publication>,
-    ledger: Ledger,
-    current: Snapshot,
-}
-
-impl Reader {
-    pub fn open(tape: &Path, path: PathBuf, plan: Option<&Path>) -> Result<Self, String> {
-        let input = BufReader::new(File::open(&path).map_err(reason)?);
-        let mut ledger = Ledger::new(tape)?;
-        if let Some(plan) = plan {
-            let bytes = std::fs::read(plan).map_err(reason)?;
-            let id = ledger.store.put(&bytes).map_err(reason)?;
-            ledger.authorize(tape, id, &bytes)?;
-        }
-        Ok(Self {
-            input,
-            path,
-            offset: 0,
-            source: Sha256::new(),
-            future: BTreeMap::new(),
-            ledger,
-            current: Snapshot::default(),
-        })
-    }
-
-    // A crash can leave a complete future question in the spool. Re-read
-    // the original frames up to each cited boundary, restoring both the
-    // accepted rows and every outstanding question before accepting more.
-    #[cfg(test)]
-    fn resume(&mut self, wanted: Citation) -> Result<(), String> {
-        let mut pending = Vec::new();
-        let mut next = Some(wanted.head);
-        while let Some(id) = next {
-            let data = self.ledger.store.get_verified(&id).map_err(reason)?;
-            let batch: Batch = serde_json::from_slice(&data).map_err(reason)?;
-            pending.push((id, batch.through, batch.end));
-            next = batch.previous;
-        }
-        for (id, through, end) in pending.into_iter().rev() {
-            let actual = self.advance(through, Some(end))?.citation;
-            if actual.map(|c| c.head) != Some(id) {
-                return Err("forecast spool disagrees with its recorded prefix".into());
-            }
-        }
-        if self.current.citation != Some(wanted) {
-            return Err("forecast history census differs at restart".into());
-        }
-        Ok(())
-    }
-
-    fn scan(&mut self, boundary: Option<u64>) -> Result<(), String> {
-        let source = self.input.get_ref().metadata().map_err(reason)?;
-        let current = self.path.metadata().map_err(reason)?;
-        if (source.dev(), source.ino()) != (current.dev(), current.ino())
-            || current.len() < self.offset
-        {
-            return Err("joint spool was replaced or truncated".into());
-        }
-        let length = match boundary {
-            Some(end) if end > current.len() || end < self.offset => {
-                return Err("forecast spool truncated at a recorded boundary".into())
-            }
-            Some(end) => end,
-            None => current.len(),
-        };
-        self.input
-            .seek(SeekFrom::Start(self.offset))
-            .map_err(reason)?;
-        let mut header = [0; 8];
-        // classified(wire_fact): eight little-endian bytes precede a forecast body.
-        while length - self.offset >= 8 {
-            self.input.read_exact(&mut header).map_err(reason)?;
-            let len = u64::from_le_bytes(header);
-            if len == 0 {
-                return Err("empty forecast frame".into());
-            }
-            let end = self
-                .offset
-                .checked_add(8)
-                .and_then(|v| v.checked_add(len))
-                .ok_or("forecast frame overflow")?;
-            if end > length {
-                break;
-            }
-            let mut data = Vec::new();
-            self.input
-                .by_ref()
-                .take(len)
-                .read_to_end(&mut data)
-                .map_err(reason)?;
-            if u64::try_from(data.len()) != Ok(len) {
-                return Err("truncated forecast body".into());
-            }
-            #[derive(Deserialize)]
-            struct Header<'a> {
-                kind: &'a str,
-                #[serde(borrow)]
-                body: &'a serde_json::value::RawValue,
-            }
-            let name: Header<'_> = serde_json::from_slice(&data).map_err(reason)?;
-            if name.kind == "whole_paid"
-                || matches!(name.kind.split_once('.'), Some(("whole_paid", _)))
-            {
-                let row: Publication = serde_json::from_slice(&data).map_err(reason)?;
-                self.future.insert((row.evidence(), self.offset), row);
-            } else {
-                // Marginal price and quantity forecasts have separate
-                // consumers. Never turn two marginals into a joint law.
-                #[derive(Deserialize)]
-                struct Scalar {
-                    mean: f64,
-                    deviation: f64,
-                    horizon_ns: u64,
-                }
-                let body: Scalar = serde_json::from_str(name.body.get()).map_err(reason)?;
-                if !body.mean.is_finite()
-                    || !body.deviation.is_finite()
-                    || !name
-                        .kind
-                        .split(':')
-                        .any(|k| k.parse::<u64>() == Ok(body.horizon_ns))
-                {
-                    return Err("unrecognized forecast row".into());
-                }
-            }
-            self.source.update(header);
-            self.source.update(&data);
-            self.offset = end;
-        }
-        if boundary.is_some_and(|end| end != self.offset) {
-            return Err("forecast spool boundary splits a frame".into());
-        }
-        Ok(())
-    }
-
-    pub fn poll(&mut self, cut: u64) -> Result<&Snapshot, String> {
-        self.advance(cut, None)
-    }
-
-    fn advance(&mut self, cut: u64, boundary: Option<u64>) -> Result<&Snapshot, String> {
-        if self.current.citation.is_some_and(|c| c.through > cut) {
-            return Err("decreasing order forecast cut".into());
-        }
-        self.scan(boundary)?;
-        let mut records = Vec::new();
-        while self
-            .future
-            .first_key_value()
-            .is_some_and(|(&(at, _), _)| at < cut)
-        {
-            let (_, row) = self
-                .future
-                .pop_first()
-                .ok_or("lost queued joint forecast")?;
-            records.push(row);
-        }
-        if !records.is_empty() {
-            let batch = Batch {
-                tape: self.ledger.tape,
-                previous: self.current.citation.map(|c| c.head),
-                design: self.ledger.designs.as_ref().map(|p| p.0),
-                through: cut,
-                end: self.offset,
-                source: self.source.clone().finalize().into(),
-                records,
-            };
-            let head = self
-                .ledger
-                .store
-                .put(&serde_json::to_vec(&batch).map_err(reason)?)
-                .map_err(reason)?;
-            self.ledger.record(head, batch)?;
-            self.current = self.ledger.snapshot();
-        }
-        Ok(&self.current)
-    }
-}
-
-pub struct Replay {
-    tape: PathBuf,
-    ledger: Ledger,
-    current: Snapshot,
-}
-impl Replay {
-    pub fn open(tape: &Path) -> Result<Self, String> {
-        Ok(Self {
-            tape: tape.to_owned(),
-            ledger: Ledger::new(tape)?,
-            current: Snapshot::default(),
-        })
-    }
-
-    pub fn restore(
-        &mut self,
-        record: &serde_json::Value,
-        cut: u64,
-    ) -> Result<Option<&Snapshot>, String> {
-        let Some(value) = record["zstar"].get("history") else {
-            return Ok(None);
-        };
-        let wanted: Citation = serde_json::from_value(value.clone()).map_err(reason)?;
-        if wanted.through > cut {
-            return Err("joint replay would use a future evidence frontier".into());
-        }
-        if self.current.citation == Some(wanted) {
-            return Ok(Some(&self.current));
-        }
-        let mut head = Some(wanted.head);
-        let mut steps = Vec::new();
-        while head != self.current.citation.map(|c| c.head) {
-            let id = head.ok_or("joint history did not extend the previous decision")?;
-            let bytes = self.ledger.store.get_verified(&id).map_err(reason)?;
-            let batch: Batch = serde_json::from_slice(&bytes).map_err(reason)?;
-            if batch.records.iter().any(|row| row.evidence() >= cut) {
-                return Err("joint replay would read future evidence".into());
-            }
-            head = batch.previous;
-            steps.push((id, batch));
-        }
-        for (id, batch) in steps.into_iter().rev() {
-            if self.ledger.citation.is_none() {
-                if let Some(plan) = batch.design {
-                    let bytes = self.ledger.store.get_verified(&plan).map_err(reason)?;
-                    self.ledger.authorize(&self.tape, plan, &bytes)?;
-                }
-            }
-            self.ledger.record(id, batch)?;
-        }
-        if self.ledger.citation != Some(wanted) {
-            return Err("joint history census differs".into());
-        }
-        self.current = self.ledger.snapshot();
-        Ok(Some(&self.current))
     }
 }
 

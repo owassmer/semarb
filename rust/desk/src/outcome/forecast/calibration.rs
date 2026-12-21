@@ -1,7 +1,7 @@
-//! Prospective calibration of the four joint cells. Each listing supplies
-//! at most one non-overlapping determination per prospective stratum.
-//! The confidence sequence bounds past *average* conditional residuals.
-//! A separate, evidence-bound premise limits transport to the next order.
+//! Prospective calibration of arbitrary-arity (`K >= 1`) single- and multi-leg joint order
+//! outcomes (`4^K` cells). Each distinct claim tuple supplies at most one non-overlapping
+//! determination per prospective stratum. The confidence sequence bounds past *average*
+//! conditional residuals. A separate, evidence-bound premise limits transport to the next order.
 use super::{
     Basis, Digest, EpistemicRecord, Issue, JointRead, Model, Publication, Subject, CELLS,
 };
@@ -133,10 +133,9 @@ fn tte_octave(tte_ns: Option<u64>) -> Option<u8> {
     }
 }
 
-/// Economic martingale stratum: pools trials across varying penny `limit`, `quantity`, `one_in`,
-/// and microsecond-jittering `arrival_ns` (which martingale residual calibration does not require
-/// to match) while isolating execution regime `(origin, basis, horizon, buy, immediate, post_only)`
-/// and ex-ante maturity octave `tte_octave`.
+/// Per-leg economic martingale stratum: pools trials across varying penny `limit`, `quantity`,
+/// `one_in`, and microsecond-jittering `arrival_ns` while isolating execution regime
+/// `(origin, basis, horizon, buy, immediate, post_only)` and ex-ante maturity octave `tte_octave`.
 #[derive(PartialEq, Eq, PartialOrd, Ord, Clone)]
 pub struct Stratum {
     origin: String,
@@ -167,6 +166,9 @@ impl From<&Subject> for Stratum {
     }
 }
 
+/// Unified economic martingale stratum for arbitrary-arity (`K >= 1`) joint issues.
+pub type MultiStratum = Vec<Stratum>;
+
 fn share(rank: u64) -> Result<Q, String> {
     let one = Q::one();
     let k = Q::from_u64(rank).add(&one);
@@ -178,73 +180,110 @@ fn grid() -> PosMag {
     PosMag::from_u64(1u64 << 53).expect("positive grid")
 }
 
+// classified(wire_fact): maximum discrete cell count where (1u64 << (m - 1)) fits strictly inside u64
+const EXACT_SHIFT_CELL_LIMIT: usize = 63;
+
 #[derive(Default)]
 struct Population {
     rank: u64,
-    seen: BTreeSet<Key>,
+    cells_len: usize,
+    seen: BTreeSet<Vec<Key>>,
     support: Arc<BTreeSet<Key>>,
-    pending: Option<Question>,
+    pending: Option<u64>,
     trials: u64,
-    hits: [u64; 4],
+    hits: BTreeMap<usize, u64>,
     unresolved: u64,
-    predicted: Option<[Q; 4]>,
+    predicted: BTreeMap<usize, Q>,
     bound: Option<Q>,
     latest: u64,
 }
 
 impl Population {
-    fn radius(&mut self, plan: &Design) -> Result<Q, String> {
+    fn radius(&mut self, plans: &[&Design]) -> Result<Q, String> {
         if let Some(r) = &self.bound {
             return Ok(r.clone());
         }
-        let Some(predicted) = &self.predicted else {
+        if self.trials == 0 {
             return Ok(Q::one());
-        };
-        let n = Q::from_u64(self.trials);
-        let risk = source_risk(0)
-            .mul(&share(plan.risk_rank)?)
+        }
+        let arity = plans.len();
+        if arity == 0 {
+            return Err("calibration population requires at least one leg".into());
+        }
+        // Exact union bound over all arities K >= 1, all leg design ranks, and all strata:
+        // sum_{K>=1} share(K-1) * prod_j share(r_j) * share(rank) = 1 => total risk <= source_risk(0).
+        let arity_rank = u64::try_from(arity - 1).map_err(|_| "arity overflow")?;
+        let mut risk = source_risk(0)
+            .mul(&share(arity_rank)?)
             .mul(&share(self.rank)?);
-        // Each nontrivial subset and its complement have identical
-        // absolute residual. There are (2^4 - 2)/2 distinct tests.
-        let pairs = (1u64 << (CELLS.len() - 1)) - 1;
-        let numerator = Q::from_u64(2 * pairs).mul(&n).mul(&n.add(&Q::one()));
-        let factor = q_div(&numerator, &risk).map_err(|e| e.to_string())?;
-        let Opt::Some { value } = log_interval(&factor, 8) else {
-            return Err("joint calibration logarithm".into());
+        let mut drift_sum = Q::zero();
+        for plan in plans {
+            risk = risk.mul(&share(plan.risk_rank)?);
+            drift_sum = drift_sum.add(&number(&plan.drift)?);
+        }
+        let n = Q::from_u64(self.trials);
+        let nn1 = n.mul(&n.add(&Q::one()));
+        // classified(wire_fact): 8-term exact rational logarithm refinement
+        const LOG_TERMS: u64 = 8;
+        let log_upper = if self.cells_len < EXACT_SHIFT_CELL_LIMIT {
+            // Each nontrivial subset and its complement have identical absolute residual.
+            let pairs = (1u64 << (self.cells_len - 1)) - 1;
+            // classified(wire_fact): factor 2 covers both signs of each nontrivial subset test
+            const TWO_SIDED: u64 = 2;
+            let factor = q_div(&Q::from_u64(TWO_SIDED * pairs).mul(&nn1), &risk)
+                .map_err(|e| e.to_string())?;
+            let Opt::Some { value } = log_interval(&factor, LOG_TERMS) else {
+                return Err("joint calibration logarithm".into());
+            };
+            value.upper
+        } else {
+            // classified(wire_fact): base 2 for exact upper bound m * ln(2) + ln(n(n+1)/risk)
+            const TWO_Q: u64 = 2;
+            let Opt::Some { value: ln2 } = log_interval(&Q::from_u64(TWO_Q), LOG_TERMS) else {
+                return Err("joint calibration binary logarithm".into());
+            };
+            let base_factor = q_div(&nn1, &risk).map_err(|e| e.to_string())?;
+            let Opt::Some { value: ln_base } = log_interval(&base_factor, LOG_TERMS) else {
+                return Err("joint calibration base logarithm".into());
+            };
+            let m = u64::try_from(self.cells_len).map_err(|_| "cell count overflow")?;
+            ln2.upper.mul(&Q::from_u64(m)).add(&ln_base.upper)
         };
-        let rho = q_div(&value.upper, &n).map_err(|e| e.to_string())?;
+        let rho = q_div(&log_upper, &n).map_err(|e| e.to_string())?;
         // An exact outward bound on sqrt(rho/2).
         let width = q_outward_pinsker_tv(&rho, &grid()).map_err(|e| e.to_string())?;
         // Total variation is the sum of positive coordinate residuals.
         // Floor the summed forecast terms, and allow every censored or
         // disputed determination to go to the most adverse cell.
         let mut excess = Q::from_u64(self.unresolved);
-        for (hits, forecast) in self.hits.iter().zip(predicted) {
-            excess = excess.add(&Q::from_u64(*hits).sub(forecast).max(&Q::zero()));
+        for (&cell_idx, &count) in &self.hits {
+            let forecast = match self.predicted.get(&cell_idx) {
+                Some(q) => q.clone(),
+                None => Q::zero(),
+            };
+            excess = excess.add(&Q::from_u64(count).sub(&forecast).max(&Q::zero()));
         }
         let observed = q_div(&excess, &n).map_err(|e| e.to_string())?;
-        let radius = observed
-            .add(&width)
-            .add(&number(&plan.drift)?)
-            .min(&Q::one());
+        let radius = observed.add(&width).add(&drift_sum).min(&Q::one());
         self.bound = Some(radius.clone());
         Ok(radius)
     }
 
     fn close(
         &mut self,
-        id: Question,
-        prediction: &[Q; 4],
+        trial_id: u64,
+        prediction: &[Q],
         hit: Option<usize>,
     ) -> Result<(), String> {
-        if self.pending == Some(id) {
+        if self.pending == Some(trial_id) {
             self.pending = None;
             self.trials = self.trials.checked_add(1).ok_or("trial count overflow")?;
-            let total = self
-                .predicted
-                .get_or_insert_with(|| std::array::from_fn(|_| Q::zero()));
-            for (sum, p) in total.iter_mut().zip(prediction) {
-                *sum = sum.add(&q_floor_on_grid(p, &grid()));
+            for (idx, p) in prediction.iter().enumerate() {
+                if p.is_positive() {
+                    let floored = q_floor_on_grid(p, &grid());
+                    let entry = self.predicted.entry(idx).or_insert_with(Q::zero);
+                    *entry = entry.add(&floored);
+                }
             }
         } else {
             // A genuine correction resolves a previously retracted trial.
@@ -254,7 +293,9 @@ impl Population {
                 .ok_or("correction without withdrawal")?;
         }
         match hit {
-            Some(k) => self.hits[k] += 1,
+            Some(k) => {
+                *self.hits.entry(k).or_insert(0) += 1;
+            }
             None => self.unresolved += 1,
         }
         self.bound = None;
@@ -262,20 +303,30 @@ impl Population {
     }
 }
 
-struct Trial {
-    key: Stratum,
+struct LegState {
     claim: Key,
     at: u64,
-    prediction: [Q; 4],
     fill: Option<(Digest, bool)>,
-    resolved: bool,
+    settlement: Option<Digest>,
+    outcome: Option<(bool, bool)>,
+    censored: bool,
+}
+
+struct Trial {
+    key: MultiStratum,
+    prediction: Vec<Q>,
+    legs: Vec<LegState>,
+    closed: bool,
+    hit_cell: Option<usize>,
 }
 
 #[derive(Default)]
 pub struct Calibration {
-    cells: BTreeMap<Stratum, Population>,
-    selected: BTreeMap<Question, Trial>,
-    labels: BTreeMap<Digest, Vec<(Question, usize)>>,
+    cells: BTreeMap<MultiStratum, Population>,
+    trials: BTreeMap<u64, Trial>,
+    by_leg: BTreeMap<Question, (u64, usize)>,
+    labels: BTreeMap<Digest, Vec<(u64, usize)>>,
+    next_trial_id: u64,
 }
 
 // classified(estimated_band): in-distribution Mahalanobis threshold (2.0 normalized sigma) above which K widens monotonically
@@ -322,20 +373,25 @@ pub fn epistemic_novelty_margin(epistemic: &EpistemicRecord) -> Result<Q, String
 }
 
 impl Calibration {
-    /// Freeze the bound before enrolling the next trial. Unsupported
-    /// interventions remain on the full simplex and cannot earn a sleeve.
-    pub fn issue(&mut self, model: Option<&Design>, issue: &Issue) -> Result<JointRead, String> {
+    /// Freeze the bound before enrolling the next trial for arbitrary-arity (`K >= 1`) single- or
+    /// multi-leg / cross-venue joint issues. Every leg must be covered by its corresponding
+    /// authorized `Design`; otherwise the read remains on the full simplex (`radius = 1`).
+    pub fn issue(&mut self, plans: &[&Design], issue: &Issue) -> Result<JointRead, String> {
         let mut read = issue.read(Q::one())?;
-        let ([subject], Some(plan)) = (issue.orders.as_slice(), model) else {
-            return Ok(read);
-        };
-        if !plan.covers(issue, subject) {
+        if plans.is_empty() || plans.len() != issue.orders.len() {
             return Ok(read);
         }
-        let key = Stratum::from(subject);
+        for (plan, subject) in plans.iter().zip(&issue.orders) {
+            if !plan.covers(issue, subject) {
+                return Ok(read);
+            }
+        }
+        let key: MultiStratum = issue.orders.iter().map(Stratum::from).collect();
         let rank = u64::try_from(self.cells.len()).map_err(|_| "stratum count")?;
+        let cells_len = read.cells.len();
         let cell = self.cells.entry(key.clone()).or_insert_with(|| Population {
             rank,
+            cells_len,
             ..Population::default()
         });
         // A delayed question cannot borrow outcomes that were still in
@@ -343,56 +399,77 @@ impl Calibration {
         if issue.evidence < cell.latest {
             return Ok(read);
         }
-        read.orders[0].account.clone_from(&plan.account);
-        let base_radius = cell.radius(plan)?;
+        for (order_ref, plan) in read.orders.iter_mut().zip(plans) {
+            order_ref.account.clone_from(&plan.account);
+        }
+        let base_radius = cell.radius(plans)?;
         let novelty = match &issue.epistemic {
             Some(ep) => epistemic_novelty_margin(ep)?,
             None => Q::zero(),
         };
         read.radius = base_radius.add(&novelty).min(&Q::one());
-        if cell.pending.is_none() && cell.seen.insert(subject.listing.clone()) {
-            let id = (subject.action_id, subject.horizon_ns);
-            let mut prediction = std::array::from_fn(|_| Q::zero());
+        let claims: Vec<Key> = issue.orders.iter().map(|s| s.listing.clone()).collect();
+        if cell.pending.is_none() && cell.seen.insert(claims) {
+            let trial_id = self.next_trial_id;
+            self.next_trial_id = self
+                .next_trial_id
+                .checked_add(1)
+                .ok_or("trial id overflow")?;
+            let mut prediction = vec![Q::zero(); cells_len];
             for (bits, mass) in &read.cells {
-                let slot = CELLS
-                    .iter()
-                    .position(|&b| b == bits[0])
-                    .ok_or("unknown joint cell")?;
-                prediction[slot] = mass.clone();
+                let idx = joint_cell_index(bits)?;
+                if idx >= prediction.len() {
+                    return Err("joint cell index out of range".into());
+                }
+                prediction[idx] = mass.clone();
             }
-            let trial = Trial {
-                key,
-                claim: subject.listing.clone(),
-                at: issue.evidence,
-                prediction,
-                fill: None,
-                resolved: false,
-            };
-            if self.selected.insert(id, trial).is_some() {
-                return Err("repeated calibration identity".into());
+            let mut legs = Vec::with_capacity(issue.orders.len());
+            for (leg_idx, subject) in issue.orders.iter().enumerate() {
+                let qid = (subject.action_id, subject.horizon_ns);
+                if self.by_leg.insert(qid, (trial_id, leg_idx)).is_some() {
+                    return Err("repeated calibration identity".into());
+                }
+                legs.push(LegState {
+                    claim: subject.listing.clone(),
+                    at: issue.evidence,
+                    fill: None,
+                    settlement: None,
+                    outcome: None,
+                    censored: false,
+                });
             }
-            cell.pending = Some(id);
+            self.trials.insert(
+                trial_id,
+                Trial {
+                    key,
+                    prediction,
+                    legs,
+                    closed: false,
+                    hit_cell: None,
+                },
+            );
+            cell.pending = Some(trial_id);
         }
         Ok(read)
     }
 
-    pub(super) fn support(&self, key: &Stratum) -> Result<Arc<BTreeSet<Key>>, String> {
+    pub(super) fn support(&self, key: &MultiStratum) -> Result<Arc<BTreeSet<Key>>, String> {
         self.cells
             .get(key)
             .map(|c| Arc::clone(&c.support))
             .ok_or_else(|| "missing calibrated cohort".into())
     }
 
-    pub fn affected(&self, settlement: &Digest) -> BTreeSet<Stratum> {
+    pub fn affected(&self, settlement: &Digest) -> BTreeSet<MultiStratum> {
         self.labels
             .get(settlement)
             .into_iter()
             .flatten()
-            .filter_map(|(id, _)| self.selected.get(id).map(|trial| trial.key.clone()))
+            .filter_map(|(trial_id, _)| self.trials.get(trial_id).map(|t| t.key.clone()))
             .collect()
     }
 
-    /// A withdrawal opens exactly the trial whose award it revoked. Its
+    /// A withdrawal opens exactly the trial leg whose award it revoked. Its
     /// execution witness remains immutable when the award is corrected.
     pub fn observe(&mut self, row: &Publication) -> Result<(), String> {
         let (id, fill, hit) = match row {
@@ -424,26 +501,44 @@ impl Calibration {
             }
             Publication::Retract { settlement, .. } => {
                 if let Some(entries) = self.labels.remove(settlement) {
-                    for (id, k) in entries {
-                        let trial = self.selected.get_mut(&id).ok_or("lost joint forecast")?;
+                    for (trial_id, leg_idx) in entries {
+                        let trial = self
+                            .trials
+                            .get_mut(&trial_id)
+                            .ok_or("lost joint forecast")?;
                         let cell = self
                             .cells
                             .get_mut(&trial.key)
                             .ok_or("lost calibration stratum")?;
-                        cell.hits[k] = cell.hits[k]
-                            .checked_sub(1)
-                            .ok_or("repeated joint retraction")?;
-                        if !Arc::make_mut(&mut cell.support).remove(&trial.claim) {
-                            return Err("missing award in calibrated cohort".into());
+                        if let Some(hit) = trial.hit_cell.take() {
+                            let count = cell
+                                .hits
+                                .get_mut(&hit)
+                                .ok_or("missing joint hit cell")?;
+                            *count = count
+                                .checked_sub(1)
+                                .ok_or("repeated joint retraction")?;
+                            if *count == 0 {
+                                cell.hits.remove(&hit);
+                            }
+                            cell.unresolved += 1;
+                            cell.bound = None;
                         }
-                        cell.unresolved += 1;
-                        cell.bound = None;
-                        if row.evidence() < trial.at {
+                        let leg = trial
+                            .legs
+                            .get_mut(leg_idx)
+                            .ok_or("missing trial leg")?;
+                        if row.evidence() < leg.at {
                             return Err("withdrawal predates settlement".into());
                         }
+                        if !Arc::make_mut(&mut cell.support).remove(&leg.claim) {
+                            return Err("missing award in calibrated cohort".into());
+                        }
                         cell.latest = cell.latest.max(row.evidence());
-                        trial.at = row.evidence();
-                        trial.resolved = false;
+                        leg.at = row.evidence();
+                        leg.outcome = None;
+                        leg.settlement = None;
+                        trial.closed = false;
                     }
                 }
                 return Ok(());
@@ -451,33 +546,77 @@ impl Calibration {
         };
         // All questions are scored prospectively. Only trials selected
         // before their labels can affect this confidence sequence.
-        let Some(trial) = self.selected.get_mut(&id) else {
+        let Some(&(trial_id, leg_idx)) = self.by_leg.get(&id) else {
             return Ok(());
         };
-        if trial.resolved
-            || row.evidence() < trial.at
-            || trial.fill.is_none() && row.evidence() == trial.at
-            || trial.fill.is_some() && trial.fill != fill
+        let trial = self
+            .trials
+            .get_mut(&trial_id)
+            .ok_or("lost joint forecast")?;
+        let leg = trial.legs.get_mut(leg_idx).ok_or("missing trial leg")?;
+        if leg.outcome.is_some()
+            || leg.censored
+            || row.evidence() < leg.at
+            || leg.fill.is_none() && row.evidence() == leg.at
+            || leg.fill.is_some() && leg.fill != fill
         {
             return Err("late, repeated or inconsistent joint label".into());
         }
+        leg.at = row.evidence();
+        leg.fill = fill;
         let cell = self
             .cells
             .get_mut(&trial.key)
             .ok_or("lost calibration stratum")?;
-        cell.close(id, &trial.prediction, hit.map(|(_, k)| k))?;
-        trial.resolved = true;
-        cell.latest = cell.latest.max(row.evidence());
-        trial.at = row.evidence();
-        trial.fill = fill;
-        if let Some((settlement, k)) = hit {
-            if !Arc::make_mut(&mut cell.support).insert(trial.claim.clone()) {
-                return Err("duplicate award in calibrated cohort".into());
+        match hit {
+            Some((settlement, k)) => {
+                leg.outcome = Some(CELLS[k]);
+                leg.settlement = Some(settlement);
+                self.labels
+                    .entry(settlement)
+                    .or_default()
+                    .push((trial_id, leg_idx));
+                if !trial.closed && trial.legs.iter().all(|l| l.outcome.is_some()) {
+                    let bits: Vec<(bool, bool)> =
+                        trial.legs.iter().filter_map(|l| l.outcome).collect();
+                    let joint_idx = joint_cell_index(&bits)?;
+                    cell.close(trial_id, &trial.prediction, Some(joint_idx))?;
+                    trial.closed = true;
+                    trial.hit_cell = Some(joint_idx);
+                    cell.latest = cell.latest.max(row.evidence());
+                    let sup = Arc::make_mut(&mut cell.support);
+                    for l in &trial.legs {
+                        sup.insert(l.claim.clone());
+                    }
+                }
             }
-            self.labels.entry(settlement).or_default().push((id, k));
+            None => {
+                leg.censored = true;
+                if !trial.closed {
+                    cell.close(trial_id, &trial.prediction, None)?;
+                    trial.closed = true;
+                    trial.hit_cell = None;
+                    cell.latest = cell.latest.max(row.evidence());
+                }
+            }
         }
         Ok(())
     }
+}
+
+fn joint_cell_index(bits: &[(bool, bool)]) -> Result<usize, String> {
+    let mut index = 0usize;
+    for &b in bits {
+        let slot = CELLS
+            .iter()
+            .position(|&c| c == b)
+            .ok_or("unknown joint cell")?;
+        index = index
+            .checked_mul(CELLS.len())
+            .and_then(|v| v.checked_add(slot))
+            .ok_or("joint cell index overflow")?;
+    }
+    Ok(index)
 }
 
 #[cfg(test)]
@@ -485,7 +624,12 @@ mod tests {
     use super::*;
     use crate::outcome::forecast::{Issue, Model};
 
-    fn sample_design(model_tape: Digest, trained_through: u64, registered_through: u64, max_wall: Option<u64>) -> Design {
+    fn sample_design(
+        model_tape: Digest,
+        trained_through: u64,
+        registered_through: u64,
+        max_wall: Option<u64>,
+    ) -> Design {
         Design {
             model: Model {
                 tape: model_tape,

@@ -964,15 +964,13 @@ fn build_components(
         )?),
         None => None,
     };
-    let same_tape = trainer
+    let trained_tape = trainer
         .lineage()
         .trained_tape
-        .is_none_or(|trained| trained == cfg.tape_id);
+        .ok_or("trained checkpoint lacks trained_tape identity")?;
+    let same_tape = trained_tape == cfg.tape_id;
     let model = Model {
-        tape: match trainer.lineage().trained_tape {
-            Some(t) => t,
-            None => cfg.tape_id,
-        },
+        tape: trained_tape,
         trained_through,
         weights_sha256: checkpoint_sha256,
         prior_sha256: prior_digest,
@@ -984,7 +982,7 @@ fn build_components(
     }
     .with_bodies(Some(bodies));
 
-    let mut ledger = Ledger::in_memory(cfg.tape_id, blobs.clone());
+    let mut ledger = Ledger::in_memory(cfg.tape_id);
     if !cfg.designs.is_empty() {
         ledger.authorize_designs(&blobs, cfg.designs)?;
     }
@@ -1476,7 +1474,7 @@ mod tests {
         // Run 1: persist 200 calibrated 15-min trials + 1 dangling unresolved pre-SIGKILL Issue.
         let (mut writer, initial) = JournalWriter::open_append(&journal_path)?;
         assert!(initial.is_empty());
-        let mut ledger1 = Ledger::in_memory(tape_id, blobs.clone());
+        let mut ledger1 = Ledger::in_memory(tape_id);
         ledger1.authorize_designs(&blobs, vec![design.clone()])?;
 
         let make_issue = |ev: u64, code: &str, rtt: u64, cents: u64| {
@@ -1558,7 +1556,7 @@ mod tests {
         // Run 2 (restart): open_append truncates the torn tail and replays all 401 valid rows.
         let (mut writer2, replayed) = JournalWriter::open_append(&journal_path)?;
         assert_eq!(replayed.len(), 401);
-        let mut ledger2 = Ledger::in_memory(tape_id, blobs.clone());
+        let mut ledger2 = Ledger::in_memory(tape_id);
         ledger2.authorize_designs(&blobs, vec![design])?;
         let mut by_cut: BTreeMap<u64, Vec<Publication>> = BTreeMap::new();
         for row in replayed {
