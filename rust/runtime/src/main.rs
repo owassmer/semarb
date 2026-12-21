@@ -239,6 +239,8 @@ const KIB_PER_MIB: f64 = 1024.0;
 const DEFAULT_DECIDE_EVERY: u64 = 0;
 // classified(measured_machine): cap per-step coupled live candidates handed to DirectZStar::request_live_candidates
 const MAX_COUPLED_CANDIDATES_PER_STEP: usize = 16;
+// classified(measured_machine): periodic live status telemetry interval on stderr (seconds)
+const LIVE_STATUS_INTERVAL_SECS: u64 = 15;
 
 #[derive(Clone, Copy)]
 struct LiveBookLeg<'a> {
@@ -646,6 +648,82 @@ struct LiveConsumer {
     engine: Engine,
     guards: Arc<Mutex<Option<Arc<GuardBook>>>>,
     queue: Arc<SolveQueue>,
+    steps: u64,
+    last_status_at: Instant,
+    last_cut: u64,
+    last_books: usize,
+    last_zstar_bounds: usize,
+}
+
+impl LiveConsumer {
+    fn emit_status(&mut self, tag: &str) {
+        let s1_json = self.s1.as_mut().map(|s1| {
+            let snap = s1.snapshot();
+            let cv = s1.cross_venue_stats();
+            let lr = s1.live_reader_stats().map(|st| {
+                json!({
+                    "docs_queued": st.docs_queued,
+                    "docs_completed": st.docs_completed,
+                    "inlines_queued": st.inlines_queued,
+                    "inlines_completed": st.inlines_completed,
+                    "weighs_queued": st.weighs_queued,
+                    "weighs_completed": st.weighs_completed,
+                    "listings_embedded": st.listings_embedded,
+                    "pairs_scored": st.pairs_scored,
+                    "pairs_coupled": st.pairs_coupled,
+                    "errors": st.errors,
+                })
+            });
+            let cross_count = |factors: &[JointFactor]| -> usize {
+                factors
+                    .iter()
+                    .filter(|f| {
+                        let mut regs = f.claims.iter().map(|c| c.registry.as_str());
+                        let Some(first) = regs.next() else {
+                            return false;
+                        };
+                        regs.any(|r| r != first)
+                    })
+                    .count()
+            };
+            json!({
+                "claims": snap.lowered.claims.len(),
+                "factors": snap.lowered.factors.len(),
+                "cross_registry_factors": cross_count(&snap.lowered.factors),
+                "credal_factors": snap.lowered.credal_factors.len(),
+                "cross_registry_credal_factors": cross_count(&snap.lowered.credal_factors),
+                "walls": snap.lowered.walls.len(),
+                "credal_walls": snap.lowered.credal_walls.len(),
+                "live_reader": lr,
+                "cross_venue": {
+                    "indexed_listings": cv.indexed_listings,
+                    "links": cv.links,
+                    "resolved_pairs": cv.resolved_pairs,
+                    "disagreements": cv.disagreements,
+                    "oracle_bands": cv.oracle_bands,
+                },
+            })
+        });
+        let status = json!({
+            "tag": tag,
+            "cut": self.last_cut,
+            "steps": self.steps,
+            "market_books": self.last_books,
+            "zstar_active_bounds": self.last_zstar_bounds,
+            "engine_census": self.engine.census(),
+            "s1": s1_json,
+        });
+        eprintln!("semarb: status {status}");
+        self.last_status_at = Instant::now();
+    }
+}
+
+impl Drop for LiveConsumer {
+    fn drop(&mut self) {
+        if self.steps > 0 {
+            self.emit_status("shutdown");
+        }
+    }
 }
 
 impl StepConsumer for LiveConsumer {
@@ -690,6 +768,9 @@ impl StepConsumer for LiveConsumer {
             zstar.observe_step(env, folded, outcome, chain, live)?;
         }
         self.engine.observe_step(env, folded, outcome)?;
+        self.steps += 1;
+        self.last_cut = outcome.cut;
+        self.last_books = folded.market.book_count();
         if live && at_head {
             let sem_snap = s1.snapshot();
             let sem_changed = sem_snap.delta.revision != self.last_s1_rev;
@@ -714,6 +795,7 @@ impl StepConsumer for LiveConsumer {
                 Some(zstar) => zstar.active_bounds(folded, env.stamp.monotonic_ns),
                 None => Vec::new(),
             };
+            self.last_zstar_bounds = zstar_bounds.len();
             if let Some(prepared) =
                 self.engine
                     .prepare_cut(folded, chain, &sem_snap, &zstar_bounds, issued)?
@@ -722,6 +804,14 @@ impl StepConsumer for LiveConsumer {
                     self.engine.requeue_unsolved(evicted);
                 }
             }
+        }
+        // classified(measured_machine): check wall clock every 1024 steps to keep on_step overhead sub-nanosecond
+        const STATUS_CHECK_MASK: u64 = 1023;
+        if live
+            && (self.steps & STATUS_CHECK_MASK) == 0
+            && self.last_status_at.elapsed() >= Duration::from_secs(LIVE_STATUS_INTERVAL_SECS)
+        {
+            self.emit_status("live");
         }
         Ok(())
     }
@@ -968,6 +1058,11 @@ fn run_live(args: Vec<String>) -> Result<(), String> {
         engine,
         guards: Arc::clone(&guards_slot),
         queue: Arc::clone(&queue),
+        steps: 0,
+        last_status_at: Instant::now(),
+        last_cut: 0,
+        last_books: 0,
+        last_zstar_bounds: 0,
     };
     let config = CaptureConfig {
         directory,
@@ -1500,6 +1595,11 @@ mod tests {
             engine: Engine::new(blobs).expect("engine"),
             guards: Arc::new(Mutex::new(Some(Arc::clone(&guards)))),
             queue,
+            steps: 0,
+            last_status_at: Instant::now(),
+            last_cut: 0,
+            last_books: 0,
+            last_zstar_bounds: 0,
         };
         let mut reader = TapeReader::open(&dir).expect("open tape");
         let mut chain = [0u8; 32];
