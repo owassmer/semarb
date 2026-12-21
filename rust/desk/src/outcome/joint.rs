@@ -2969,6 +2969,33 @@ fn assemble_until(
                 }
             }
         }
+        // Any leg covered by a calibrated joint `(filled, paid)` `$Z^*$` `JointRead` is governed
+        // directly by that calibrated joint distribution — never clobbered by legacy pre-`$Z^*$`
+        // marginal/conditional fill heuristics in the same `LawBook`.
+        let mut zstar_covered = vec![false; orders.len()];
+        for (law, candidates) in applicable.values() {
+            if let Law::Event { parts, .. } = law {
+                if !parts.iter().any(|p| p.paid.is_some()) {
+                    continue;
+                }
+                let covers = |part: &Part, l: usize| part.order.covers(orders[l].1);
+                if parts.len() == 1 {
+                    for &l in candidates {
+                        if covers(&parts[0], l) {
+                            zstar_covered[l] = true;
+                        }
+                    }
+                } else {
+                    for mine in candidates.chunk_by(|&a, &b| orders[a].0 == orders[b].0) {
+                        if let Some(assigned) = assign(parts, mine, &covers) {
+                            for l in assigned {
+                                zstar_covered[l] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for (law, candidates) in applicable.into_values() {
             budget.check()?;
             match law {
@@ -2994,6 +3021,9 @@ fn assemble_until(
                     lower,
                 } => {
                     for l in candidates {
+                        if zstar_covered[l] {
+                            continue;
+                        }
                         let leg = orders[l].1;
                         if !order.covers(leg) {
                             continue;
@@ -3167,10 +3197,14 @@ fn assemble_until(
                     lower,
                     upper,
                 } => {
+                    let marginal_fill_only = parts.len() == 1 && parts[0].paid.is_none();
                     let covers = |part: &Part, l: usize| part.order.covers(orders[l].1);
                     let mut matches: Vec<Vec<usize>> = Vec::new();
                     if parts.len() == 1 {
                         for l in candidates {
+                            if marginal_fill_only && zstar_covered[l] {
+                                continue;
+                            }
                             if covers(&parts[0], l) {
                                 matches.push(vec![l]);
                             }

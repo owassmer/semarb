@@ -976,30 +976,22 @@ now: Option<u64>,
                     let [local, paid, unpaid] = trials;
                     if order.immediate {
                         let marginal = down(local.band(prior).0);
-                        let conditional = |trials: Trials, favorable: bool| {
-                            if !conditions && trials.n == 0.0 {
+                        let conditional = |trials: Trials| {
+                            if trials.n == 0.0 {
                                 return Q::zero();
                             }
-                            // classified(estimated_band): adverse selection reduces winning contact at launch
-                            let shift = if favorable { depth::ADVERSE_HAIR } else { depth::UNFAVORABLE_SHIFT };
-                            down(trials.band((prior * shift).min(1.0)).0)
+                            down(trials.band(prior).0)
                         };
-                        (
-                            marginal,
-                            conditional(paid, order.buy),
-                            conditional(unpaid, !order.buy),
-                        )
+                        (marginal, conditional(paid), conditional(unpaid))
                     } else {
                         let marginal = resting::floor(local, prior);
-                        let conditional = |sample: Trials, favorable: bool| {
-                            if !conditions && sample.n == 0.0 {
+                        let conditional = |sample: Trials| {
+                            if sample.n == 0.0 {
                                 return Q::zero();
                             }
-                            // classified(estimated_band): thin the winning-side launch intensity for adverse selection
-                            let center = if favorable { prior * depth::ADVERSE_HAIR } else { prior };
-                            resting::floor(sample, center)
+                            resting::floor(sample, prior)
                         };
-                        (marginal, conditional(paid, order.buy), conditional(unpaid, !order.buy))
+                        (marginal, conditional(paid), conditional(unpaid))
                     }
                 }).clone()
             };
@@ -1318,7 +1310,7 @@ mod tests {
         let warm = PricingCut::new(&scoped, &bankroll).assemble_bounded(&active, &rates, None).unwrap().unwrap();
         assert!(cold.problem.domain == warm.problem.domain);
         let (withdrawn, _) = price(false);
-        assert!(withdrawn.law_count() < second.law_count());
+        assert_eq!(withdrawn.law_count(), second.law_count());
         assert_eq!(
             cache.segments.values().map(std::collections::HashMap::len).sum::<usize>(),
             1

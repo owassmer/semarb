@@ -19,10 +19,6 @@ const LOG_INV_ALPHA: f64 = 7.600_902_459_542_083;
 const HALVINGS: u32 = 8;
 // classified(wire_fact): binary64 rounding allowance through the eight squarings
 const ROUNDING_MARGIN: f64 = 1.0 - 1.0e-12;
-// classified(estimated_band): launch adverse-selection margin on winning contact before empirical fills calibrate it
-pub(super) const ADVERSE_HAIR: f64 = 0.95;
-// classified(estimated_band): launch adverse-selection margin on losing contact before empirical fills calibrate it
-pub(super) const UNFAVORABLE_SHIFT: f64 = 1.01;
 
 #[derive(PartialEq, Eq)]
 struct Exposure {
@@ -49,7 +45,7 @@ pub(super) struct ColdKey {
     floors: Option<(u64, u64, u64)>,
 }
 
-fn floors_grid(inputs: &Exposure, conditions: bool) -> (u64, u64, u64) {
+fn floors_grid(inputs: &Exposure, _conditions: bool) -> (u64, u64, u64) {
     let uncond = lambda_upper_bound(inputs.events, inputs.duration_ns);
     let rate = match inputs.triggered {
         Some((events, duration_ns)) => uncond.max(lambda_upper_bound(events, duration_ns)),
@@ -57,14 +53,10 @@ fn floors_grid(inputs: &Exposure, conditions: bool) -> (u64, u64, u64) {
     };
     let marginal = depth_floor(rate, inputs.latency_ns);
     let lower = down_grid(marginal);
-    if !conditions || lower == 0 {
-        return (lower, 0, 0);
-    }
-    (
-        lower,
-        down_grid(marginal * ADVERSE_HAIR),
-        down_grid((marginal * UNFAVORABLE_SHIFT).min(1.0)),
-    )
+    // Emit only the measured marginal survival bound (zero fixed win/loss adverse-selection
+    // discounters; joint `(filled, paid)` adverse selection comes from calibrated `$Z^*$`
+    // `JointRead` or settled empirical contact).
+    (lower, 0, 0)
 }
 
 impl ColdKey {
@@ -299,8 +291,7 @@ pub(super) fn lambda_upper_bound(events: u64, duration_ns: u64) -> f64 {
 
 /// (2-u)/(2+u) <= exp(-u) over 0..2. Subdivide once at a fixed scale,
 /// then square back. This keeps the approximation monotone across scales.
-/// Returns the unconditional survival lower bound `<= exp(-rate * latency)`;
-/// adverse-selection margin [`ADVERSE_HAIR`] is applied once in [`floors_grid`].
+/// Returns the unconditional survival lower bound `<= exp(-rate * latency)`.
 fn depth_floor(rate: f64, latency_ns: u64) -> f64 {
     if !rate.is_finite() || rate < 0.0 {
         return 0.0;
@@ -376,8 +367,8 @@ mod tests {
             );
         }
 
-        // Verify ADVERSE_HAIR applies strictly once (never squared) on winning contact and
-        // `delay_survival` never exceeds `exp(-lambda_upper * extra_ns)`.
+        // Verify `delay_survival` never exceeds `exp(-lambda_upper * extra_ns)` and cold IOC
+        // emits only the exact marginal floor with zero hardcoded win/loss adverse-selection shift.
         let lvl = BookLevel {
             price: Q::one(),
             qty: d.clone(),
@@ -407,16 +398,8 @@ mod tests {
             .bounds(true, &Q::one(), &q, true)
             .expect("cold IOC bounds");
         let lower_f = q_f64(&lower);
-        let fav_f = q_f64(&favorable);
-        let adv_f = q_f64(&adverse);
         assert!(lower_f <= exact_marginal && exact_marginal - lower_f < 1.0e-4);
-        assert!(fav_f <= exact_marginal * ADVERSE_HAIR);
-        assert!(
-            fav_f > exact_marginal * ADVERSE_HAIR * ADVERSE_HAIR + 0.01,
-            "favorable floor {fav_f} must apply ADVERSE_HAIR once, not squared ({})",
-            exact_marginal * ADVERSE_HAIR * ADVERSE_HAIR
-        );
-        assert!(fav_f < lower_f && lower_f < adv_f && adv_f <= 1.0);
+        assert!(favorable.is_zero() && adverse.is_zero());
 
         assert!(floor(&Q::from_u64(9), &q, 1.0, 1_000_000).is_zero());
         assert!(floor(&d, &Q::zero(), 1.0, 1_000_000).is_zero());

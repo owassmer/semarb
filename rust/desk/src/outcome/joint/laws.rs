@@ -616,6 +616,10 @@ impl<'a> LawBook<'a> {
         key: OrderKey<'b>,
     ) -> impl Iterator<Item = (usize, &'b Law)> + 'b {
         let other = self.index.orders.get(&key);
+        let agnostic = key
+            .has_account_or_closing()
+            .then(|| self.index.orders.get(&key.market_agnostic()))
+            .flatten();
         let listing = key.listing;
         let native = self
             .index
@@ -635,6 +639,7 @@ impl<'a> LawBook<'a> {
             .into_iter()
             .flatten()
             .copied()
+            .chain(agnostic.into_iter().flatten().copied())
             .chain(native)
             .filter(|&(i, law)| {
                 if self.replacement.is_none() {

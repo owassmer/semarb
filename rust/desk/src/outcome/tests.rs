@@ -450,6 +450,121 @@ pub(super) mod decision {
     }
 
     #[test]
+    fn zstar_market_agnostic_joint_read_binds_authenticated_legs_and_supersedes_legacy_fill_heuristics() {
+        let (mut scoped, mut bankroll, base_leg) = one_take(10);
+        let acct = bankroll.pools[0].account.clone();
+        let auth_leg = base_leg.clone().in_account(&acct);
+        assert_eq!(auth_leg.account.as_deref(), Some(acct.as_str()));
+
+        // Rebuild the menu with the authenticated leg (matching live `Scoped::from_snapshot`).
+        let menu = scoped.menus.remove(0);
+        let lot = menu.alternatives[1].lots[0].clone();
+        let auth_take = Alternative::orders(
+            ActKind::Take,
+            vec![auth_leg.clone()],
+            vec![lot],
+            Vec::new(),
+        )
+        .unwrap();
+        let rebuilt = Menu::build(
+            menu.cut,
+            menu.at,
+            menu.now.clone(),
+            menu.chain,
+            bankroll.numeraire.clone(),
+            menu.domain.clone(),
+            menu.inventory.clone(),
+            Arc::new(Vec::new()),
+            vec![Alternative::hold(), auth_take],
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        scoped.menus.push(rebuilt);
+        // Ensure bankroll has plenty of headroom.
+        bankroll.pools[0].available_cash = Q::from_u64(1_000);
+
+        // Causally isolated `$Z^*$` `OrderRef` always sets `account: None, closing: false`.
+        let mut zstar_order = OrderRef::of(&base_leg);
+        zstar_order.account = None;
+        zstar_order.closing = false;
+
+        // Positive controls: covers authenticated opening & closing legs at <= quantity.
+        assert!(zstar_order.covers(&auth_leg));
+        let mut auth_closing = auth_leg.clone();
+        auth_closing.closing = true;
+        assert!(zstar_order.covers(&auth_closing));
+        let validity = OrderRef::validity([(&zstar_order, 42)]);
+        assert_eq!(validity(&auth_leg), Some(42));
+        assert_eq!(validity(&auth_closing), Some(42));
+
+        // Adversarial controls: oversized leg, wrong side, or wrong limit must NOT match.
+        let bigger = auth_leg
+            .with_quantity(auth_leg.quantity.add(&Q::one()))
+            .unwrap();
+        assert!(!zstar_order.covers(&bigger));
+        assert_eq!(validity(&bigger), None);
+        let mut other_side = auth_leg.clone();
+        other_side.side = Side::Sell;
+        assert!(!zstar_order.covers(&other_side));
+
+        let read = JointRead {
+            cut: 1,
+            orders: vec![zstar_order.clone()],
+            cells: vec![
+                (vec![(true, true)], q(90, 100)),
+                (vec![(true, false)], q(5, 100)),
+                (vec![(false, true)], q(3, 100)),
+                (vec![(false, false)], q(2, 100)),
+            ],
+            radius: q(1, 100),
+        };
+        let zstar_only = CredalSet::from_reads(&[read], 1).unwrap();
+        let pure = super::super::joint::decide_priced(
+            &scoped,
+            &bankroll,
+            &zstar_only,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            pure.decision.tier,
+            Some(Tier::CredalGrowth),
+            "causally isolated Z* JointRead must certify authenticated live legs"
+        );
+        assert!(pure.decision.units[0].is_positive());
+
+        // Sovereignty control: conflicting legacy pre-Z* marginal/conditional fill laws in the
+        // same CredalSet (which would contradict P(fill) <= 0.97 if applied!) must be ignored
+        // whenever a calibrated Z* JointRead already covers the leg.
+        let mut mixed = zstar_only.clone();
+        let legacy_ref = OrderRef::of(&auth_leg);
+        mixed.laws.push(Law::Event {
+            parts: vec![super::super::credal::Part {
+                order: legacy_ref.clone(),
+                filled: Some(true),
+                paid: None,
+            }],
+            lower: q(999, 1_000),
+            upper: Q::one(),
+        });
+        mixed.laws.push(Law::ConditionalFill {
+            order: Box::new(legacy_ref),
+            positive: false,
+            lower: Q::one(),
+        });
+        let sovereign = super::super::joint::decide_priced(
+            &scoped,
+            &bankroll,
+            &mixed,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(sovereign.decision.tier, Some(Tier::CredalGrowth));
+        assert!(sovereign.decision.units == pure.decision.units);
+    }
+
+    #[test]
     fn passive_quote_coordinates_follow_the_admitted_batch() {
         let (scoped, _, _) = one_quote(10);
         let batch = &scoped.menus[0].alternatives;

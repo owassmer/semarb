@@ -131,6 +131,27 @@ impl<'a> OrderKey<'a> {
     pub(super) fn sized(leg: &'a Leg) -> (Self, OrderedQ<&'a Q>) {
         (Self::of(leg), OrderedQ(&leg.quantity))
     }
+
+    /// Account-agnostic, opening-canon market key matching causally isolated `$Z^*$` reads
+    /// (`account: None, closing: false`) against any authenticated opening or closing leg on
+    /// the identical `(origin, solicitation, listing, buy, immediate, post_only, limit)` order.
+    pub(super) fn market_agnostic(&self) -> Self {
+        Self {
+            origin: self.origin,
+            account: None,
+            solicitation: self.solicitation,
+            listing: self.listing,
+            buy: self.buy,
+            closing: false,
+            immediate: self.immediate,
+            post_only: self.post_only,
+            limit: OrderedQ(self.limit.0),
+        }
+    }
+
+    pub(super) fn has_account_or_closing(&self) -> bool {
+        self.account.is_some() || self.closing
+    }
 }
 
 impl OrderRef {
@@ -186,7 +207,21 @@ impl OrderRef {
                 return None;
             }
             let (key, quantity) = OrderKey::sized(leg);
-            by_key.get(&key)?.range(quantity..).next().map(|(_, &until)| until)
+            let exact = by_key
+                .get(&key)
+                .and_then(|sizes| sizes.range(quantity.clone()..).next().map(|(_, &u)| u));
+            let agnostic = if key.account.is_some() || key.closing {
+                by_key
+                    .get(&key.market_agnostic())
+                    .and_then(|sizes| sizes.range(quantity..).next().map(|(_, &u)| u))
+            } else {
+                None
+            };
+            match (exact, agnostic) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            }
         }
     }
 
@@ -195,9 +230,17 @@ impl OrderRef {
         move |leg| valid(leg).is_some()
     }
 
-    /// Whether `leg` is this order at no more than the quantity read.
+    /// Whether `leg` is this order at no more than the quantity read: exact identity match, or a
+    /// causally isolated account-agnostic market read (`account: None, closing: false`, as emitted
+    /// by `$Z^*$`) matching any authenticated opening or closing leg on the same market order.
     pub fn covers(&self, leg: &Leg) -> bool {
-        self.key() == OrderKey::of(leg) && leg.quantity.compare(&self.quantity) != Cmp::Greater
+        let leg_key = OrderKey::of(leg);
+        let key_matches = if self.account.is_none() && !self.closing {
+            self.key() == leg_key.market_agnostic()
+        } else {
+            self.key() == leg_key
+        };
+        key_matches && leg.quantity.compare(&self.quantity) != Cmp::Greater
     }
 }
 

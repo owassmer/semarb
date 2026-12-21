@@ -230,16 +230,10 @@ fn cold_ioc_follows_size_timing_coverage_and_first_peer_across_attach() {
     }
     let (first, refused) = price(&fills, &view, &scoped, &all, &mut cache);
     assert!(refused.is_empty());
-    let [
-        (None, lower),
-        (Some(true), favorable),
-        (Some(false), adverse),
-    ] = first.as_slice()
-    else {
-        panic!("expected marginal and both conditional floors")
+    let [(None, lower)] = first.as_slice() else {
+        panic!("expected pure marginal survival floor with zero synthetic conditional shift (got {} rows)", first.len())
     };
-    assert!(favorable.is_positive() && favorable.compare(lower) == Cmp::Less);
-    assert!(adverse.compare(lower) == Cmp::Greater && adverse.compare(&Q::one()) == Cmp::Less);
+    assert!(lower.is_positive() && lower.compare(&Q::one()) == Cmp::Less);
     let (slower, _) = price(&fills, &view, &scoped, &routes.before(2), &mut cache);
     assert!(slower[0].1.compare(lower) == Cmp::Less);
     scoped.menus[0].at.monotonic_ns += 1_000_000;
@@ -1799,7 +1793,7 @@ mod coverage {
         assert_eq!(fills.activity.span(&name, &idx), Some((0, t2 - t1)));
         let (laws_ok, refused_ok) = price(&fills, &view, &scoped, &routes, &mut cache);
         assert!(refused_ok.is_empty(), "quiet unbroken WS book must price cold IOC; refused={refused_ok:?}");
-        assert_eq!(laws_ok.len(), 3, "expected marginal + favorable + adverse floors");
+        assert_eq!(laws_ok.len(), 1, "expected pure marginal survival floor without synthetic win/loss shifts");
 
         // Adversarial control 1: streamless (`stream_id == 0`) book with no window MUST fail closed.
         let rest_view = make_view(0, t0);
