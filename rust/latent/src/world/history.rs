@@ -270,6 +270,10 @@ pub struct History {
     /// Legs of combinations the history read whose instrument the view did not hold then.
     unstated_legs: u64,
     coder: Option<Arc<Coder>>,
+    /// Priority subjects queued for immediate coding ahead of bulk cold-boot backlog
+    /// (actively queried `own_row` / `declared_rows` in `observe_nonblocking` and live `Reported`
+    /// benchmark feeds).
+    priority_uncoded: Vec<(Subject, usize)>,
     /// Newly tracked subjects awaiting text coding: listings, governing sources, and reported series.
     uncoded: Vec<(Subject, usize)>,
     last_scale: BTreeMap<Key, f32>,
@@ -589,6 +593,8 @@ impl History {
             track.queued_for_coding = false;
             self.free_rows.push(row);
         }
+        self.priority_uncoded
+            .retain(|(_, row)| !self.tracks[*row].retired);
         self.uncoded.retain(|(_, row)| !self.tracks[*row].retired);
         Ok(to_evict.len())
     }
@@ -660,29 +666,35 @@ impl History {
 
     /// Number of queued subjects awaiting off-thread or synchronous text coding.
     pub fn uncoded_len(&self) -> usize {
-        self.uncoded.len()
+        self.priority_uncoded.len() + self.uncoded.len()
     }
 
-    /// Extract up to `max_subjects` uncoded active subjects' tokenized passages without running
-    /// DeBERTa so a background worker thread can compute [`Coder::codes`] off `"one-view"`.
-    pub fn drain_uncoded(
+    #[allow(clippy::too_many_arguments)]
+    fn drain_queue(
         &mut self,
+        queue: &mut Vec<(Subject, usize)>,
+        is_priority: bool,
         view: &View,
         processor: &Processor,
         max_subjects: usize,
-    ) -> Result<Vec<(usize, u64, Vec<Text>)>, String> {
-        if self.uncoded.is_empty() || max_subjects == 0 {
-            return Ok(Vec::new());
-        }
-        let mut out = Vec::new();
+        seen_rows: &mut BTreeSet<usize>,
+        out: &mut Vec<(usize, u64, Vec<Text>)>,
+    ) -> Result<(), String> {
         let mut idx = 0usize;
-        while idx < self.uncoded.len() && out.len() < max_subjects {
-            let (subject, row) = self.uncoded[idx].clone();
+        while idx < queue.len() && out.len() < max_subjects {
+            let (subject, row) = queue[idx].clone();
             idx += 1;
-            if row >= self.tracks.len() || self.tracks[row].retired {
+            if row >= self.tracks.len()
+                || self.tracks[row].retired
+                || self.memory.code(row).is_some()
+                || !seen_rows.insert(row)
+            {
                 continue;
             }
-            if matches!(subject, Subject::Agreement(_)) && self.tracks[row].anchor.ended {
+            if !is_priority
+                && matches!(subject, Subject::Agreement(_))
+                && self.tracks[row].anchor.ended
+            {
                 continue;
             }
             let generation = self.tracks[row].generation;
@@ -691,7 +703,51 @@ impl History {
                 out.push((row, generation, texts));
             }
         }
-        self.uncoded.drain(..idx);
+        queue.drain(..idx);
+        Ok(())
+    }
+
+    /// Extract up to `max_subjects` uncoded active subjects' tokenized passages without running
+    /// DeBERTa so a background worker thread can compute [`Coder::codes`] off `"one-view"`.
+    /// Drains `priority_uncoded` (actively queried listings, declared neighbors, and live
+    /// `Reported` benchmark feeds) strictly ahead of the bulk FIFO backlog.
+    pub fn drain_uncoded(
+        &mut self,
+        view: &View,
+        processor: &Processor,
+        max_subjects: usize,
+    ) -> Result<Vec<(usize, u64, Vec<Text>)>, String> {
+        if (self.priority_uncoded.is_empty() && self.uncoded.is_empty()) || max_subjects == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut seen_rows = BTreeSet::new();
+        let mut prio = std::mem::take(&mut self.priority_uncoded);
+        let res_p = self.drain_queue(
+            &mut prio,
+            true,
+            view,
+            processor,
+            max_subjects,
+            &mut seen_rows,
+            &mut out,
+        );
+        self.priority_uncoded = prio;
+        res_p?;
+        if out.len() < max_subjects {
+            let mut bulk = std::mem::take(&mut self.uncoded);
+            let res_b = self.drain_queue(
+                &mut bulk,
+                false,
+                view,
+                processor,
+                max_subjects,
+                &mut seen_rows,
+                &mut out,
+            );
+            self.uncoded = bulk;
+            res_b?;
+        }
         Ok(out)
     }
 
@@ -1115,7 +1171,11 @@ impl History {
                         self.memory.moved(r, &prev_latest, &new_latest)?;
                         self.memory.set_ended(r, ended, &new_latest)?;
                         if queue_now {
-                            self.uncoded.push((subject.clone(), r));
+                            if matches!(subject, Subject::Reported { .. }) {
+                                self.priority_uncoded.push((subject.clone(), r));
+                            } else {
+                                self.uncoded.push((subject.clone(), r));
+                            }
                         }
                     }
                     None => {
@@ -1199,7 +1259,11 @@ impl History {
                             self.memory.set_ended(new_row, true, &self.tracks[new_row].latest)?;
                         }
                         if queue_now {
-                            self.uncoded.push((subject.clone(), new_row));
+                            if matches!(subject, Subject::Reported { .. }) {
+                                self.priority_uncoded.push((subject.clone(), new_row));
+                            } else {
+                                self.uncoded.push((subject.clone(), new_row));
+                            }
                         }
                         self.rows.insert(key_buf.clone(), new_row);
                     }
@@ -1371,6 +1435,10 @@ impl History {
         let cut = self.next.checked_sub(1).ok_or("empty history")?;
         if self.memory.recalling() {
             if allow_sync_coding {
+                if !self.priority_uncoded.is_empty() {
+                    let prio = std::mem::take(&mut self.priority_uncoded);
+                    self.uncoded.extend(prio);
+                }
                 self.code_uncoded(view, processor, None)?;
             }
             let tracks = &self.tracks;
@@ -1711,26 +1779,41 @@ impl History {
             // coded on demand even if they have not yet received a live book or trade print.
             let mut needed_rows: Vec<usize> = declared_rows.clone();
             if let Some(&own_row) = self.rows.get(&own_subject.key()) {
-                if self.memory.code(own_row).is_none() && !self.tracks[own_row].queued_for_coding {
-                    self.tracks[own_row].queued_for_coding = true;
-                    self.uncoded.push((own_subject.clone(), own_row));
+                if self.memory.code(own_row).is_none() {
+                    if allow_sync_coding {
+                        if !self.tracks[own_row].queued_for_coding {
+                            self.tracks[own_row].queued_for_coding = true;
+                            self.uncoded.push((own_subject.clone(), own_row));
+                        }
+                    } else {
+                        self.tracks[own_row].queued_for_coding = true;
+                        self.priority_uncoded.push((own_subject.clone(), own_row));
+                    }
                 }
                 needed_rows.push(own_row);
             }
             for key in declared.keys() {
                 if let Some(&row) = self.rows.get(key) {
-                    if !own_rows.contains(&row)
-                        && self.memory.code(row).is_none()
-                        && !self.tracks[row].queued_for_coding
-                    {
+                    if !own_rows.contains(&row) && self.memory.code(row).is_none() {
                         if let Some(subj) = declared_subjects.get(key) {
-                            self.tracks[row].queued_for_coding = true;
-                            self.uncoded.push((subj.clone(), row));
+                            if allow_sync_coding {
+                                if !self.tracks[row].queued_for_coding {
+                                    self.tracks[row].queued_for_coding = true;
+                                    self.uncoded.push((subj.clone(), row));
+                                }
+                            } else {
+                                self.tracks[row].queued_for_coding = true;
+                                self.priority_uncoded.push((subj.clone(), row));
+                            }
                         }
                     }
                 }
             }
             if allow_sync_coding {
+                if !self.priority_uncoded.is_empty() {
+                    let prio = std::mem::take(&mut self.priority_uncoded);
+                    self.uncoded.extend(prio);
+                }
                 self.code_uncoded(view, processor, Some(&needed_rows))?;
             }
         }
@@ -2430,6 +2513,38 @@ mod tests {
         let fresh_applied = h.install_codes(&[(recycled_row, current_gen, [0.25; super::super::memory::CODE])], 100)?;
         assert_eq!(fresh_applied, 1);
         assert_eq!(h.memory.code(recycled_row), Some(&[0.25; super::super::memory::CODE]));
+
+        // Verify priority coding queue: live Reported stream is routed into priority_uncoded
+        // ahead of bulk Agreement backlog so cold-boot listings never starve active feeds.
+        let eth_party = Party::of(Scoped::of(b"party", b"cfbenchmarks"));
+        let eth_qty = Quantity::of(Scoped::of(b"index", b"ETHUSD_RTI"));
+        h.register_series_descriptors([SeriesDescriptor {
+            publisher: "cfbenchmarks".into(),
+            measure: "index".into(),
+            roles: Vec::new(),
+            unit: "Ratio".into(),
+            subject_registry: None,
+        }]);
+        apply_ev(
+            &mut h,
+            5_000,
+            Event::StreamTick {
+                party: eth_party.clone(),
+                quantity: eth_qty.clone(),
+                stream_label: "ETHUSD_RTI".into(),
+                value: Q::from_u64(3_500),
+                unit: exact::unit::UnitSpec::of(
+                    exact::unit::Dimension::Ratio,
+                    exact::unit::Denominator::One,
+                    exact::num::PosQ::one(),
+                ),
+                valid_at: None,
+            },
+        )?;
+        assert!(
+            h.priority_uncoded.iter().any(|(s, _)| matches!(s, Subject::Reported { .. })),
+            "live registered Reported feed must enter priority_uncoded ahead of bulk FIFO"
+        );
         Ok(())
     }
 }

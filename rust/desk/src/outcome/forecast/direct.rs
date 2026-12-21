@@ -347,6 +347,8 @@ struct CodedBatch {
 struct Frontend {
     model: Model,
     same_tape: bool,
+    replayed_cuts: BTreeSet<u64>,
+    max_replayed_cut: Option<u64>,
     history: History,
     processor: Processor,
     compiler: Compiler,
@@ -613,7 +615,11 @@ impl Frontend {
                 .max_maturity_wall_ns
                 .is_some_and(|max_wall| t.stamp.wall_ns > max_wall)
         };
-        let active_serving = serving && prospective && self.stats.model_invalidated_at.is_none();
+        let past_journal = self
+            .max_replayed_cut
+            .is_none_or(|max_ev| cut > max_ev);
+        let active_serving =
+            serving && prospective && past_journal && self.stats.model_invalidated_at.is_none();
 
         self.panel.routes_mut().observe_record(&env.record, step)?;
         let stepped = self.panel.step(folded, t)?;
@@ -630,7 +636,10 @@ impl Frontend {
         )?;
 
         if self.sampler.is_some() {
-            if !active_serving {
+            if !active_serving || shed_live_probes {
+                if active_serving && shed_live_probes {
+                    self.stats.dropped_probes += 1;
+                }
                 if let Some(sampler) = &mut self.sampler {
                     sampler.observe_books(t);
                 }
@@ -1012,9 +1021,13 @@ fn build_components(
         ..DirectZStarReport::default()
     };
 
+    let replayed_cuts: BTreeSet<u64> = replayed_by_cut.keys().copied().collect();
+
     let frontend = Frontend {
         model: model.clone(),
         same_tape,
+        replayed_cuts,
+        max_replayed_cut,
         history,
         processor,
         compiler,
@@ -1187,19 +1200,21 @@ impl AsyncDirectZStar {
                             let is_probe = work.is_probe;
                             if fatal.is_none() {
                                 match worker.process(*work) {
-                                    Ok((coded, _)) => {
+                                    Ok((coded, changed_pubs)) => {
                                         if let Some(batch) = coded {
                                             let _ = codes_tx.send(batch);
                                         }
-                                        let snap = Arc::new(worker.ledger.snapshot());
-                                        let cit = worker.ledger.citation();
-                                        let rep = worker.report.clone();
-                                        let mut guard = worker_published
-                                            .lock()
-                                            .expect("zstar published poisoned");
-                                        guard.snapshot = snap;
-                                        guard.citation = cit;
-                                        guard.report = rep;
+                                        if !changed_pubs.is_empty() {
+                                            let snap = Arc::new(worker.ledger.snapshot());
+                                            let cit = worker.ledger.citation();
+                                            let rep = worker.report.clone();
+                                            let mut guard = worker_published
+                                                .lock()
+                                                .expect("zstar published poisoned");
+                                            guard.snapshot = snap;
+                                            guard.citation = cit;
+                                            guard.report = rep;
+                                        }
                                     }
                                     Err(err) => {
                                         fatal = Some(err.clone());
@@ -1217,7 +1232,18 @@ impl AsyncDirectZStar {
                         WorkerMsg::Flush(reply) => {
                             let res = match &fatal {
                                 Some(err) => Err(err.clone()),
-                                None => Ok(()),
+                                None => {
+                                    let snap = Arc::new(worker.ledger.snapshot());
+                                    let cit = worker.ledger.citation();
+                                    let rep = worker.report.clone();
+                                    let mut guard = worker_published
+                                        .lock()
+                                        .expect("zstar published poisoned");
+                                    guard.snapshot = snap;
+                                    guard.citation = cit;
+                                    guard.report = rep;
+                                    Ok(())
+                                }
                             };
                             let _ = reply.send(res);
                         }
@@ -1277,14 +1303,25 @@ impl AsyncDirectZStar {
             shed_live_probes,
         )?;
 
-        // Always deliver steps that carry control events, live probes, or journal catch-up cuts;
-        // skip sending completely empty non-serving steps so idle ticks cost ~0 channel traffic.
+        let mut needs_journal_replay = false;
+        while self
+            .frontend
+            .replayed_cuts
+            .first()
+            .is_some_and(|&ev| ev <= work.cut)
+        {
+            let _ = self.frontend.replayed_cuts.pop_first();
+            needs_journal_replay = true;
+        }
+        // Always deliver steps carrying live probes, panel actions/labels, invalidations,
+        // run boundaries, or due durable-journal catch-up cuts; skip empty idle catch-up ticks
+        // so restart replay never allocates millions of no-op `Box<ZStarWork>` queue entries.
         let needs_worker = work.is_probe
             || !work.actions.is_empty()
             || !work.labels.is_empty()
             || !work.invalidations.is_empty()
             || work.began_run
-            || !serving;
+            || needs_journal_replay;
         if needs_worker {
             if work.is_probe {
                 self.inflight_probes.fetch_add(1, Ordering::AcqRel);
