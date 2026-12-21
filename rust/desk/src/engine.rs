@@ -259,8 +259,6 @@ impl PreparedCut {
                 SearchBudget {
                     duration: search_budget,
                     interrupt: None,
-                    replay_after: None,
-                    replay_refined: false,
                 },
             )?;
             let is_unavailable = |column: &Column, branch: Option<&ConditionalLaw>| -> bool {
@@ -355,8 +353,6 @@ impl PreparedCut {
                 let budget = SearchBudget {
                     duration: search_budget,
                     interrupt: None,
-                    replay_after: None,
-                    replay_refined: false,
                 };
                 let mut branch_priced = match pricing_cut.price_component_reporting(
                     ComponentQuery {
@@ -382,8 +378,6 @@ impl PreparedCut {
                         SearchBudget {
                             duration: search_budget,
                             interrupt: None,
-                            replay_after: None,
-                            replay_refined: false,
                         },
                     )?,
                 };
@@ -444,8 +438,6 @@ impl PreparedCut {
                         SearchBudget {
                             duration: search_budget,
                             interrupt: None,
-                            replay_after: None,
-                            replay_refined: false,
                         },
                     )?;
                     if !fresh.joint.shares_exposure(&priced.joint) {

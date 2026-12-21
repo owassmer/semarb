@@ -3647,8 +3647,6 @@ pub fn decide_remaining(
 
 /// A decision under the rate each pool's capital earns, found with it.
 pub struct Priced {
-    /// First active comparison used a completed global refinement.
-    pub refined: bool,
     pub joint: Joint,
     pub decision: Decision,
     /// The rate, per second, each pool's flows were discounted at in `joint`.
@@ -3762,7 +3760,6 @@ pub fn decide_priced(
         &SleeveLedger::new(),
         None,
         None,
-        false,
     )
 }
 
@@ -3774,7 +3771,6 @@ pub fn decide_priced_bounded(
     credal: &CredalSet,
     base: &BTreeMap<view::state::AccountKey, Q>,
     search_budget: Option<Duration>,
-    force_budget_hit: bool,
 ) -> Result<Priced, String> {
     decide_priced_with_sleeves(
         scoped,
@@ -3785,7 +3781,6 @@ pub fn decide_priced_bounded(
         &SleeveLedger::new(),
         None,
         search_budget,
-        force_budget_hit,
     )
 }
 
@@ -3800,7 +3795,6 @@ pub fn decide_priced_with_sleeves(
     sleeves: &SleeveLedger,
     sleeve_of: Option<&dyn Fn(&Column) -> Sleeve>,
     search_budget: Option<Duration>,
-    force_budget_hit: bool,
 ) -> Result<Priced, String> {
     decide_priced_with_interrupt(
         scoped,
@@ -3812,7 +3806,6 @@ pub fn decide_priced_with_sleeves(
         sleeve_of,
         search_budget,
         None,
-        force_budget_hit,
     )
 }
 
@@ -3830,28 +3823,22 @@ pub fn decide_priced_with_interrupt(
     sleeve_of: Option<&dyn Fn(&Column) -> Sleeve>,
     search_budget: Option<Duration>,
     interrupt: Option<Arc<AtomicBool>>,
-    force_budget_hit: bool,
 ) -> Result<Priced, String> {
     price_until(
         scoped, bankroll, credal, base, goal, sleeves, sleeve_of,
         SearchBudget {
             duration: search_budget,
             interrupt,
-            replay_after: force_budget_hit.then_some(0),
-            replay_refined: false,
         },
     )
 }
 
-/// A live search uses one duration and a shared cancellation signal across
-/// rate iterations. Replay uses the completed iteration count without a clock.
+/// Wall-clock duration and cooperative cancellation signal bounding a live search across rate
+/// iterations (`ACCEPTANCE.md` Meta-Law #4: async execution scheduling is never replay gauge).
 #[derive(Default)]
 pub struct SearchBudget {
     pub duration: Option<Duration>,
     pub interrupt: Option<Arc<AtomicBool>>,
-    pub replay_after: Option<usize>,
-    /// Cold replay must solve the indicated goal without a timing race.
-    pub replay_refined: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4210,7 +4197,6 @@ impl PricingCut<'_> {
             chosen_cash_floor,
         };
         Ok(Some(Priced {
-            refined: false,
             joint: full_joint,
             decision: lifted,
             rates: sub_priced.rates,
@@ -4246,8 +4232,7 @@ impl PricingCut<'_> {
     ) -> Result<Priced, String> {
         let scoped = self.scoped;
         let bankroll = self.bankroll;
-        let SearchBudget { duration: search_budget, interrupt, replay_after, replay_refined } = control;
-        let mut refined = false;
+        let SearchBudget { duration: search_budget, interrupt } = control;
         let deadline = search_budget.map(|b| Instant::now() + b);
         let budget = Budget { deadline, interrupt: interrupt.as_deref() };
         let mut rates = base.clone();
@@ -4259,12 +4244,7 @@ impl PricingCut<'_> {
         }
         let mut local_sleeves = None;
         loop {
-            let build = if replay_after == Some(searches) {
-                Err(BuildError::Interrupted)
-            } else {
-                assemble_until(self, credal, &rates, &budget)
-            };
-            let joint = match build {
+            let joint = match assemble_until(self, credal, &rates, &budget) {
                 Ok(joint) => joint,
                 Err(BuildError::Invalid(reason)) => return Err(reason),
                 Err(BuildError::Interrupted) => break,
@@ -4290,13 +4270,7 @@ impl PricingCut<'_> {
             let solve = |target| proposer::factored::with_interrupt(interrupt.clone(), || {
                 fast::decide_exact(&joint, sleeves, col_sleeves, deadline, target, None)
             });
-            let decision = if replay_refined && searches == 0 {
-                if reusable.is_none() || deadline.is_some() || goal != Goal::Publish {
-                    return Err("refinement requires an active untimed replay".into());
-                }
-                refined = true;
-                solve(Goal::CloseGap)?
-            } else if let Some(state) = reusable {
+            let decision = if let Some(state) = reusable {
                 let eligible: Vec<_> = col_sleeves.iter().map(|&s| sleeves.is_active(s)).collect();
                 let slot = || state.comparison.lock().map_err(|_| "comparison state poisoned");
                 // A competing or interrupted solve cannot withdraw a completed
@@ -4350,7 +4324,6 @@ impl PricingCut<'_> {
                         last
                     }
                     None => Priced {
-                        refined,
                         joint,
                         decision,
                         rates,
@@ -4361,7 +4334,6 @@ impl PricingCut<'_> {
             taken.push(decision.units.clone());
             let raise = binding_rates(&joint, &decision, bankroll)?;
             let current = Priced {
-                refined,
                 joint,
                 decision,
                 rates: rates.clone(),
@@ -4393,7 +4365,6 @@ impl PricingCut<'_> {
         };
         let joint = assemble(&unevaluated, bankroll, &CredalSet::vacuous(), base)?;
         Ok(Priced {
-            refined: false,
             decision: fast::timed_out_decision(&joint),
             joint,
             rates,

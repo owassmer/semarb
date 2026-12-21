@@ -686,22 +686,6 @@ pub(super) mod decision {
         assert!(reports == [(1, bound.decision.units.clone())]);
         assert_eq!(live.decision.interrupted_after, Some(1));
         assert!(live.decision.units == reports[0].1);
-        for count in [0, 1] {
-            let replay = cut.price_reporting(
-                &laws, &BTreeMap::new(), Goal::CloseGap, &SleeveLedger::new(), None,
-                SearchBudget { replay_after: Some(count), ..Default::default() },
-                |answer| assert_eq!(answer.searches, count),
-            ).unwrap();
-            assert_eq!(replay.searches, count);
-            assert_eq!(replay.decision.timed_out, count == 0);
-            if count == 0 {
-                assert!(replay.joint.columns.is_empty());
-            } else {
-                assert!(replay.decision.units == live.decision.units);
-                assert!(replay.rates == live.rates);
-                assert_eq!(replay.decision.interrupted_after, live.decision.interrupted_after);
-            }
-        }
     }
 
     #[test]
@@ -1094,7 +1078,7 @@ pub(super) mod decision {
         let signal = Arc::new(AtomicBool::new(true));
         let price = |laws: &CredalSet| decide_priced_with_interrupt(
             &scoped, &bankroll, laws, &BTreeMap::new(), Goal::Publish,
-            &SleeveLedger::new(), None, None, Some(signal.clone()), false,
+            &SleeveLedger::new(), None, None, Some(signal.clone()),
         );
         let invalid = CredalSet { laws: vec![Law::World {
             at: std::sync::Arc::from([]), lower: Q::one(), upper: Q::zero(),
@@ -1121,7 +1105,6 @@ pub(super) mod decision {
             &credal,
             &rates,
             None,
-            false,
         )
         .unwrap();
         assert_eq!(normal.decision.tier, Some(Tier::CredalGrowth));
@@ -1133,7 +1116,6 @@ pub(super) mod decision {
             &credal,
             &rates,
             Some(std::time::Duration::ZERO),
-            false,
         )
         .unwrap();
         assert_eq!(expired.decision.tier, None);
@@ -1143,19 +1125,6 @@ pub(super) mod decision {
             .decision
             .refusals
             .contains_key("search: wall-clock budget exceeded"));
-        // Replay control: `force_budget_hit = true` reproduces the exact timed-out hold deterministically.
-        let replayed = super::super::joint::decide_priced_bounded(
-            &scoped,
-            &bankroll,
-            &credal,
-            &rates,
-            None,
-            true,
-        )
-        .unwrap();
-        assert_eq!(replayed.decision.tier, None);
-        assert!(replayed.decision.timed_out);
-        assert!(replayed.decision.units == replayed.joint.hold);
     }
 
     #[test]
