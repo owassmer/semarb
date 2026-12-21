@@ -900,3 +900,38 @@ fn economic_strata_coalesce_varying_price_size_and_jittering_rtt_and_isolate_yea
     );
     Ok(())
 }
+
+#[test]
+fn parse_designs_accepts_single_object_and_multi_scope_array_and_refuses_empty()
+-> Result<(), String> {
+    let f = Fixture::new();
+    let d0 = Design {
+        model: f.model.clone(),
+        registered_through: 0,
+        evidence_sha256: f.chain,
+        origin: "kalshi".into(),
+        account: None,
+        basis: Basis::Displayed,
+        horizon_ns: 0,
+        route_rtt: true,
+        max_age_ns: 60_000_000_000,
+        drift: "1/100".into(),
+        risk_rank: 0,
+    };
+    let mut d1 = d0.clone();
+    d1.origin = "polymarket-us".into();
+    d1.risk_rank = 1;
+
+    let one_bytes = serde_json::to_vec(&d0).map_err(reason)?;
+    let parsed_one = parse_designs(&one_bytes)?;
+    assert_eq!(parsed_one.len(), 1);
+    assert_eq!(parsed_one[0].origin, "kalshi");
+
+    let many_bytes = serde_json::to_vec(&vec![d0, d1]).map_err(reason)?;
+    let parsed_many = parse_designs(&many_bytes)?;
+    assert_eq!(parsed_many.len(), 2);
+    assert_eq!(parsed_many[1].origin, "polymarket-us");
+
+    assert!(parse_designs(b"[]").is_err());
+    Ok(())
+}

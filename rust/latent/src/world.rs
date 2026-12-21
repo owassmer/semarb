@@ -28,7 +28,7 @@ pub use history::{
     inline_tokens, reported_summary_text, value, History, Learned, Observation, SeriesDescriptor,
     Text,
 };
-pub use memory::{Recall, RecallCensus};
+pub use memory::{Code, Recall, RecallCensus};
 pub use network::{Architecture, Coder, Kept, SWEEP_TOKENS};
 pub use physical::q_to_f64;
 pub use reading::governance::FloatDType;

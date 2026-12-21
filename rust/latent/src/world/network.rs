@@ -768,7 +768,7 @@ impl Coder {
     }
 
     /// Each group's whitened, L2-normalized, orthonormal-projected text code (`CODE = 64`).
-    pub(super) fn codes(&self, groups: &[&[Text]]) -> Result<Vec<Code>, String> {
+    pub fn codes(&self, groups: &[&[Text]]) -> Result<Vec<Code>, String> {
         let means = self.means(groups)?;
         let (rows, rest) = means.as_chunks::<HIDDEN>();
         if !rest.is_empty() || rows.len() != groups.len() {

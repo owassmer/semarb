@@ -120,6 +120,67 @@ impl Snapshot {
         }
         (ready, next)
     }
+
+    /// Return all currently active, non-disputed, unfixed, book-matched, time-valid bounds
+    /// directly against ONE canonical [`view::Folded`] at exclusive `cut`.
+    pub fn active_bounds(
+        &self,
+        folded: &view::Folded,
+        cut: u64,
+        now_ns: u64,
+        disputes: &Disputes,
+    ) -> Vec<Arc<Bound>> {
+        filter_active_bounds(
+            self.trained_through,
+            self.active.iter(),
+            folded,
+            cut,
+            now_ns,
+            disputes,
+        )
+    }
+}
+
+fn filter_active_bounds<'a>(
+    trained_through: Option<u64>,
+    bounds: impl Iterator<Item = &'a Arc<Bound>>,
+    folded: &view::Folded,
+    cut: u64,
+    now_ns: u64,
+    disputes: &Disputes,
+) -> Vec<Arc<Bound>> {
+    if trained_through.is_some_and(|trained| disputes.affects(trained)) {
+        return Vec::new();
+    }
+    let mut ready = Vec::new();
+    for bound in bounds {
+        if disputes.disputed(&bound.support)
+            || bound.receipt >= cut
+            || now_ns < bound.issued
+            || now_ns >= bound.until
+        {
+            continue;
+        }
+        let listing = Agreement::of(Scoped::of(
+            &bound.order.listing.0,
+            &bound.order.listing.1,
+        ));
+        if folded.view.payout_fix(&listing).is_some() {
+            continue;
+        }
+        let book_matches = match folded.market.book(&bound.order.origin, &listing) {
+            Some(b) => b.cut == bound.book,
+            None => folded
+                .market
+                .top(&bound.order.origin, &listing)
+                .is_some_and(|t| t.cut == bound.book),
+        };
+        if !book_matches {
+            continue;
+        }
+        ready.push(Arc::clone(bound));
+    }
+    ready
 }
 
 type Target = (String, view::Key, bool, bool, bool, String, String);
@@ -144,6 +205,20 @@ struct Notice {
 enum DesignPayload {
     One(Box<Design>),
     Many(Vec<Design>),
+}
+
+/// Parse a `--zstar-design` JSON payload accepting either a single `Design` object or a
+/// non-empty multi-scope JSON array `[Design, ...]`.
+pub fn parse_designs(bytes: &[u8]) -> Result<Vec<Design>, String> {
+    let payload: DesignPayload = serde_json::from_slice(bytes).map_err(reason)?;
+    let list = match payload {
+        DesignPayload::One(d) => vec![*d],
+        DesignPayload::Many(v) => v,
+    };
+    if list.is_empty() {
+        return Err("empty order transport design list".into());
+    }
+    Ok(list)
 }
 
 pub(crate) struct Ledger {
@@ -228,11 +303,7 @@ impl Ledger {
     }
 
     fn authorize(&mut self, tape: &Path, id: Digest, bytes: &[u8]) -> Result<(), String> {
-        let payload: DesignPayload = serde_json::from_slice(bytes).map_err(reason)?;
-        let list = match payload {
-            DesignPayload::One(d) => vec![*d],
-            DesignPayload::Many(v) => v,
-        };
+        let list = parse_designs(bytes)?;
         let blobs = BlobStore::for_tape_dir(tape);
         validate_designs(self.tape, &blobs, &list)?;
         self.designs = Some((id, list));
@@ -277,6 +348,17 @@ impl Ledger {
         self.citation
     }
 
+    /// Every issued trial not yet closed by an `Outcome` or `Censored` notice (used on
+    /// post-crash `Record::Began` recovery to conservatively censor dangling prior-run trials
+    /// so `Calibration` strata never deadlock with a stuck `pending` slot).
+    pub(crate) fn unresolved_ids(&self) -> Vec<Id> {
+        self.issued
+            .iter()
+            .filter(|(_, q)| !q.resolved)
+            .map(|(&id, _)| id)
+            .collect()
+    }
+
     fn trained_through(&self) -> Option<u64> {
         self.designs.as_ref().and_then(|(_, list)| {
             list.iter()
@@ -295,41 +377,14 @@ impl Ledger {
         now_ns: u64,
         disputes: &Disputes,
     ) -> Vec<Arc<Bound>> {
-        if self
-            .trained_through()
-            .is_some_and(|trained| disputes.affects(trained))
-        {
-            return Vec::new();
-        }
-        let mut ready = Vec::new();
-        for bound in self.active.values() {
-            if disputes.disputed(&bound.support)
-                || bound.receipt >= cut
-                || now_ns < bound.issued
-                || now_ns >= bound.until
-            {
-                continue;
-            }
-            let listing = Agreement::of(Scoped::of(
-                &bound.order.listing.0,
-                &bound.order.listing.1,
-            ));
-            if folded.view.payout_fix(&listing).is_some() {
-                continue;
-            }
-            let book_matches = match folded.market.book(&bound.order.origin, &listing) {
-                Some(b) => b.cut == bound.book,
-                None => folded
-                    .market
-                    .top(&bound.order.origin, &listing)
-                    .is_some_and(|t| t.cut == bound.book),
-            };
-            if !book_matches {
-                continue;
-            }
-            ready.push(Arc::clone(bound));
-        }
-        ready
+        filter_active_bounds(
+            self.trained_through(),
+            self.active.values(),
+            folded,
+            cut,
+            now_ns,
+            disputes,
+        )
     }
 
     fn design_for(&self, issue: &Issue) -> Option<&Design> {

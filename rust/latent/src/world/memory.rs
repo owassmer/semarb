@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, BinaryHeap};
 /// Width of a subject's text code: its statements pooled by global attention, whitened and
 /// projected by orthonormal-initialized `text_code`.
 pub(super) const CODE: usize = 64;
-pub(super) type Code = [f32; CODE];
+pub type Code = [f32; CODE];
 /// What a subject's key is a map of: its physical state, then its text code (zero where none).
 const CONTENT: usize = P + CODE;
 type Content = [f32; CONTENT];

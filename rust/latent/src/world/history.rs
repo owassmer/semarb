@@ -224,6 +224,9 @@ struct Track {
     latest: Physical,
     anchor: Anchor64,
     samples: u64,
+    /// Monotonic generation stamped on creation/recycling so stale async codes never overwrite
+    /// a newly recycled slot after `evict_ended`.
+    generation: u64,
     has_market_activity: bool,
     queued_for_coding: bool,
     retired: bool,
@@ -248,6 +251,8 @@ pub struct History {
     /// Each tracked subject's row, by its key (`O(1)` lookup without per-tick tree traversal).
     rows: HashMap<Vec<u8>, usize>,
     tracks: Vec<Track>,
+    /// Monotonic counter stamped onto every newly allocated or recycled `Track`.
+    next_generation: u64,
     /// Recycled `tracks` / `memory` row indices freed by [`History::evict_ended`].
     free_rows: Vec<usize>,
     /// Observable desk intervention features (`Subject::Intervention`) kept isolated from public tracks.
@@ -598,6 +603,7 @@ impl History {
         memory.clear();
         let coder = self.coder.take();
         let series_descriptors = std::mem::take(&mut self.series_descriptors);
+        let next_generation = self.next_generation;
         *self = Self {
             next,
             loader,
@@ -605,6 +611,7 @@ impl History {
             tape,
             rates,
             event_rate,
+            next_generation,
             memory,
             audit: self.audit,
             observations: self.observations,
@@ -649,6 +656,69 @@ impl History {
         let measure = String::from_utf8_lossy(quantity.id().registry());
         self.series_descriptors
             .contains_key(&(publisher.into_owned(), measure.into_owned()))
+    }
+
+    /// Number of queued subjects awaiting off-thread or synchronous text coding.
+    pub fn uncoded_len(&self) -> usize {
+        self.uncoded.len()
+    }
+
+    /// Extract up to `max_subjects` uncoded active subjects' tokenized passages without running
+    /// DeBERTa so a background worker thread can compute [`Coder::codes`] off `"one-view"`.
+    pub fn drain_uncoded(
+        &mut self,
+        view: &View,
+        processor: &Processor,
+        max_subjects: usize,
+    ) -> Result<Vec<(usize, u64, Vec<Text>)>, String> {
+        if self.uncoded.is_empty() || max_subjects == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut idx = 0usize;
+        while idx < self.uncoded.len() && out.len() < max_subjects {
+            let (subject, row) = self.uncoded[idx].clone();
+            idx += 1;
+            if row >= self.tracks.len() || self.tracks[row].retired {
+                continue;
+            }
+            if matches!(subject, Subject::Agreement(_)) && self.tracks[row].anchor.ended {
+                continue;
+            }
+            let generation = self.tracks[row].generation;
+            let texts = self.statements(view, &subject, processor)?;
+            if !texts.is_empty() {
+                out.push((row, generation, texts));
+            }
+        }
+        self.uncoded.drain(..idx);
+        Ok(out)
+    }
+
+    /// Install text codes computed off `"one-view"` by a background [`Coder`] worker, ignoring
+    /// any slot that was retired or recycled (`generation` mismatch) while coding ran.
+    pub fn install_codes(
+        &mut self,
+        codes: &[(usize, u64, Code)],
+        elapsed_ns: u128,
+    ) -> Result<usize, String> {
+        let mut applied = 0usize;
+        for &(row, generation, code) in codes {
+            let Some(track) = self.tracks.get(row) else {
+                continue;
+            };
+            if track.retired || track.generation != generation {
+                continue;
+            }
+            let latest = track.latest;
+            self.memory.set_code(row, code, &latest)?;
+            applied += 1;
+        }
+        if applied > 0 {
+            self.coded += u64::try_from(applied).map_err(|_| "a count of subjects")?;
+            self.coding_ns += elapsed_ns;
+        }
+        Ok(applied)
     }
 
     /// Code every subject first tracked since the last coding, from its own statements, before any
@@ -1095,6 +1165,7 @@ impl History {
                             | Subject::Reported { .. }
                             | Subject::Desk => None,
                         };
+                        self.next_generation = self.next_generation.wrapping_add(1);
                         let track = Track {
                             kind: subject.kind(),
                             key: key_buf.clone(),
@@ -1103,6 +1174,7 @@ impl History {
                             latest,
                             anchor,
                             samples: 1,
+                            generation: self.next_generation,
                             has_market_activity: activity,
                             queued_for_coding: queue_now,
                             retired: false,
@@ -1265,10 +1337,42 @@ impl History {
         listing: &Agreement,
         book_seq: Option<u64>,
     ) -> Result<Observation, String> {
+        self.observe_inner(folded, processor, at, origin, listing, book_seq, true)
+    }
+
+    /// Non-blocking observation for live hot-path `"one-view"` use (`ACCEPTANCE.md` B3):
+    /// settles memory and recalls over all already-coded live subjects in microseconds without
+    /// ever invoking DeBERTa synchronously (any uncoded subjects remain queued for
+    /// [`Self::drain_uncoded`] + [`Self::install_codes`] on a dedicated background worker).
+    pub fn observe_nonblocking(
+        &mut self,
+        folded: &view::Folded,
+        processor: &Processor,
+        at: Stamp,
+        origin: &str,
+        listing: &Agreement,
+        book_seq: Option<u64>,
+    ) -> Result<Observation, String> {
+        self.observe_inner(folded, processor, at, origin, listing, book_seq, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn observe_inner(
+        &mut self,
+        folded: &view::Folded,
+        processor: &Processor,
+        at: Stamp,
+        origin: &str,
+        listing: &Agreement,
+        book_seq: Option<u64>,
+        allow_sync_coding: bool,
+    ) -> Result<Observation, String> {
         let view = &folded.view;
         let cut = self.next.checked_sub(1).ok_or("empty history")?;
         if self.memory.recalling() {
-            self.code_uncoded(view, processor, None)?;
+            if allow_sync_coding {
+                self.code_uncoded(view, processor, None)?;
+            }
             let tracks = &self.tracks;
             self.memory.settle(&|row| &tracks[row].latest)?;
         }
@@ -1626,7 +1730,9 @@ impl History {
                     }
                 }
             }
-            self.code_uncoded(view, processor, Some(&needed_rows))?;
+            if allow_sync_coding {
+                self.code_uncoded(view, processor, Some(&needed_rows))?;
+            }
         }
         self.observations += 1;
         let audit = self.audit && self.observations.is_power_of_two();
@@ -2312,6 +2418,18 @@ mod tests {
         }
         assert_eq!(h.track_slots(), slots_before);
         assert_eq!(h.active_tracks(), 15);
+
+        // Verify generation guard: a stale async code targeting a recycled row with an outdated
+        // generation is safely ignored, whereas the current generation applies cleanly.
+        let recycled_row = h.rows[&Subject::Agreement(Agreement::of(Scoped::of(b"test", b"FRESH-0"))).key()];
+        let current_gen = h.tracks[recycled_row].generation;
+        assert!(current_gen > 1);
+        let stale_applied = h.install_codes(&[(recycled_row, current_gen - 1, [0.5; super::super::memory::CODE])], 100)?;
+        assert_eq!(stale_applied, 0, "stale async generation must never overwrite a recycled slot");
+        assert!(h.memory.code(recycled_row).is_none());
+        let fresh_applied = h.install_codes(&[(recycled_row, current_gen, [0.25; super::super::memory::CODE])], 100)?;
+        assert_eq!(fresh_applied, 1);
+        assert_eq!(h.memory.code(recycled_row), Some(&[0.25; super::super::memory::CODE]));
         Ok(())
     }
 }
