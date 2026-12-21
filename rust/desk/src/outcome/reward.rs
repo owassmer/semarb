@@ -1648,10 +1648,10 @@ pub struct Rewards {
     // Each venue's declared rule, by the registry its programs are agreements of.
     rules: std::sync::Arc<BTreeMap<Vec<u8>, RestingRewardSpec>>,
     // Programs whose end waits on their market's declaration, by market.
-    waiting: BTreeMap<Key, Vec<(Key, exact::name::Agreement, Vec<Param>)>>,
+    waiting: BTreeMap<Key, Vec<(Key, exact::name::Agreement)>>,
     programs: std::sync::Arc<BTreeMap<Key, Program>>,
     // Persistent O(log N) order-independent SHA-256 trie over declared programs.
-    // Lazily initialized after checkpoint load; maintained incrementally on every `state()`.
+    // Lazily initialized only when `digest()` is called; maintained incrementally thereafter.
     program_commitment: std::sync::OnceLock<ProgramCommitment>,
     // Revision log keyed by market listing so incremental `Rewards::anchors` and
     // `RewardIndex::jobs` dirty only the affected market(s) when a program changes.
@@ -2252,8 +2252,8 @@ impl Rewards {
                         | Period::Fixed { until: None, .. }
                 ) {
                     let waiting = self.waiting.entry(program.market.clone()).or_default();
-                    waiting.retain(|(id, _, _)| id != &key);
-                    waiting.push((key.clone(), agreement.clone(), params.to_vec()));
+                    waiting.retain(|(id, _)| id != &key);
+                    waiting.push((key.clone(), agreement.clone()));
                 }
                 self.state(key, program);
             }
@@ -2262,8 +2262,8 @@ impl Rewards {
             }
             Err(ReadError::WaitingMarket(market, reason)) => {
                 let waiting = self.waiting.entry(market).or_default();
-                waiting.retain(|(id, _, _)| id != &key);
-                waiting.push((key.clone(), agreement.clone(), params.to_vec()));
+                waiting.retain(|(id, _)| id != &key);
+                waiting.push((key.clone(), agreement.clone()));
                 self.insert_refusal(key, reason);
             }
             Err(ReadError::Failed(reason)) => {
@@ -2275,8 +2275,11 @@ impl Rewards {
     /// A market's terms were stated: they may state the close its settlement-ended programs waited on.
     fn retry(&mut self, view: &View, market: &Key) {
         if let Some(waiting) = self.waiting.remove(market) {
-            for (_, program, params) in waiting {
-                self.read(view, &program, &params);
+            for (key, program) in waiting {
+                match view.agreement_params(&program) {
+                    Some(params) => self.read(view, &program, &params),
+                    None => self.remove_program(&key),
+                }
             }
         }
     }
@@ -2286,7 +2289,7 @@ impl Rewards {
     pub fn reset_declarations(&mut self) {
         self.rules = Default::default();
         self.waiting.clear();
-        self.program_commitment = std::sync::OnceLock::from(ProgramCommitment::default());
+        self.program_commitment = std::sync::OnceLock::new();
         self.programs = Default::default();
         self.of_market = Default::default();
         self.market_revisions = Default::default();
@@ -2320,7 +2323,7 @@ impl Rewards {
         agreements: &BTreeMap<Key, (exact::name::Agreement, Vec<Param>)>,
     ) {
         self.waiting.clear();
-        self.program_commitment = std::sync::OnceLock::from(ProgramCommitment::default());
+        self.program_commitment = std::sync::OnceLock::new();
         self.programs = Default::default();
         self.of_market = Default::default();
         self.market_revisions = Default::default();
@@ -2350,7 +2353,7 @@ impl Rewards {
             }
         }
         if let Some(waiters) = self.waiting.get_mut(&removed.market) {
-            waiters.retain(|(key, _, _)| key != id);
+            waiters.retain(|(key, _)| key != id);
             if waiters.is_empty() {
                 self.waiting.remove(&removed.market);
             }
@@ -2360,26 +2363,49 @@ impl Rewards {
     /// Apply only declaration events from `step` (resting-reward rules, agreement terms, and
     /// listings), skipping book scoring. Used during steady-state observation.
     pub fn observe_declarations(&mut self, view: &View, step: &intake::FoldOutcome) {
+        let mut rules_changed = false;
+        let mut changed_agreements: Option<Option<std::collections::HashSet<&Key>>> = None;
         for event in &step.events {
             if let Event::VenueTermDeclared(record) = event {
                 if let VenueTermRule::RestingReward(spec) = &record.rule {
                     self.insert_rule(spec.program_registry.as_bytes().to_vec(), (**spec).clone());
+                    rules_changed = true;
                 }
             }
             if let Event::AgreementTerms { agreement, .. } = event {
+                let is_rule = self.rules.contains_key(agreement.id().registry());
                 let key = scoped_key(agreement.id());
-                match view.agreement_params(agreement) {
-                    Some(params) => {
-                        self.read(view, agreement, &params);
-                        self.retry(view, &key);
+                let is_waiting = self.waiting.contains_key(&key);
+                if !is_rule && !is_waiting {
+                    continue;
+                }
+                if is_rule {
+                    let already_known =
+                        self.programs.contains_key(&key) || self.refused.contains_key(&key);
+                    let unchanged_in_view = !rules_changed && already_known && {
+                        let set = changed_agreements.get_or_insert_with(|| {
+                            view.changed_agreements_since(step.cut)
+                                .map(|iter| iter.collect())
+                        });
+                        set.as_ref().is_some_and(|keys| !keys.contains(&key))
+                    };
+                    if !unchanged_in_view {
+                        match view.agreement_params(agreement) {
+                            Some(params) => self.read(view, agreement, &params),
+                            None => self.remove_program(&key),
+                        }
                     }
-                    None => self.remove_program(&key),
+                }
+                if is_waiting {
+                    self.retry(view, &key);
                 }
             }
             if let Event::ListingDeclared { listing, .. } = event {
                 let key = scoped_key(listing.id());
                 self.remove_refusal(&key);
-                self.retry(view, &key);
+                if self.waiting.contains_key(&key) {
+                    self.retry(view, &key);
+                }
             }
         }
         if !self.programs.is_empty() || !self.refused.is_empty() {
@@ -2701,9 +2727,6 @@ impl Rewards {
                     }
                 }
             }
-        }
-        if self.programs.is_empty() {
-            let _ = self.program_commitment.set(ProgramCommitment::default());
         }
         if let Some(commitment) = self.program_commitment.get_mut() {
             commitment.set(program_key_hash(&id), Some(program_value_hash(&id, &program)));
@@ -4644,7 +4667,13 @@ mod tests {
         for (id, p) in entries.iter().rev() {
             reverse.state(id.clone(), p.clone());
         }
+        // Program commitment trie stays lazily uninitialized on the hot fold path until `digest()`
+        // is actually requested, avoiding millions of SHA-256 hashes during live/replay startup.
+        assert!(forward.program_commitment.get().is_none());
+        assert!(reverse.program_commitment.get().is_none());
         assert_eq!(forward.digest(), reverse.digest());
+        assert!(forward.program_commitment.get().is_some());
+        assert!(reverse.program_commitment.get().is_some());
         // Mutate one entry in both orders and confirm persistent CoW snapshot isolation.
         let snap = forward.counts();
         let snap_digest = snap.digest();
@@ -4990,14 +5019,25 @@ mod tests {
         let params = base_pmus_params(b"m_live", b"live", start, Some(event));
 
         // Before market declares close: refused once, even if re-delivered twice.
-        let empty = View::default();
-        rewards.read(&empty, &prog_ag, &params);
-        rewards.read(&empty, &prog_ag, &params);
+        let mut folded = Folded::default();
+        folded.apply(
+            1,
+            view::Stamp {
+                wall_ns: start * NS_PER_SECOND,
+                monotonic_ns: 1,
+            },
+            &Event::AgreementTerms {
+                agreement: prog_ag.clone(),
+                params: params.clone(),
+            },
+        );
+        rewards.read(&folded, &prog_ag, &params);
+        rewards.read(&folded, &prog_ag, &params);
         assert_eq!(rewards.programs(), 0);
         assert_eq!(rewards.refusal_counts().values().sum::<u64>(), 1);
 
-        // Once market declares its close in the view, retry resolves the program and clears its refusal.
-        let mut folded = Folded::default();
+        // Once market declares its close in the view, retry resolves the program from authoritative
+        // `View` agreement params and clears its refusal.
         let close_params = vec![Param {
             quantity: exact::name::Quantity::of(Name::of(b"term", b"latest_expiration_time")),
             value: ParamValue::Instant {
@@ -5005,10 +5045,10 @@ mod tests {
             },
         }];
         folded.apply(
-            1,
+            2,
             view::Stamp {
                 wall_ns: start * NS_PER_SECOND,
-                monotonic_ns: 1,
+                monotonic_ns: 2,
             },
             &Event::ListingDeclared {
                 listing: market_ag.clone(),
@@ -5020,6 +5060,17 @@ mod tests {
         rewards.retry(&folded, &scoped_key(market_ag.id()));
         assert_eq!(rewards.programs(), 1);
         assert!(rewards.refusal_counts().is_empty());
+
+        // Adversarial control: if a waiting program was removed from `View` before its market
+        // listing arrived, `retry` never resurrects stale params.
+        let mut rewards_evicted = Rewards::default();
+        let spec2 = pmus_spec();
+        rewards_evicted.insert_rule(spec2.program_registry.as_bytes().to_vec(), spec2);
+        rewards_evicted.read(&View::default(), &prog_ag, &params);
+        assert_eq!(rewards_evicted.refusal_counts().values().sum::<u64>(), 1);
+        rewards_evicted.retry(&View::default(), &scoped_key(market_ag.id()));
+        assert_eq!(rewards_evicted.programs(), 0);
+        assert!(rewards_evicted.refusal_counts().is_empty());
     }
 
     #[test]
