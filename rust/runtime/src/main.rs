@@ -17,7 +17,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -242,6 +242,8 @@ const DEFAULT_DECIDE_EVERY: u64 = 0;
 const MAX_COUPLED_CANDIDATES_PER_STEP: usize = 16;
 // classified(measured_machine): periodic live status telemetry interval on stderr (seconds)
 const LIVE_STATUS_INTERVAL_SECS: u64 = 15;
+// classified(measured_machine): maximum wait before preparing a fresh cut for an idle solver during sustained WS bursts (ms)
+const LIVE_BURST_PREPARE_MS: u64 = 500;
 
 #[derive(Clone, Copy)]
 struct LiveBookLeg<'a> {
@@ -615,6 +617,7 @@ fn current_rss_mib() -> Option<f64> {
 struct SolveQueue {
     slot: Mutex<Option<([u8; 32], PreparedCut)>>,
     ready: Condvar,
+    occupied: AtomicBool,
 }
 
 impl SolveQueue {
@@ -622,12 +625,18 @@ impl SolveQueue {
         Arc::new(Self {
             slot: Mutex::new(None),
             ready: Condvar::new(),
+            occupied: AtomicBool::new(false),
         })
+    }
+
+    fn has_pending(&self) -> bool {
+        self.occupied.load(Ordering::Acquire)
     }
 
     fn push_latest(&self, chain: [u8; 32], cut: PreparedCut) -> Option<PreparedCut> {
         let mut guard = self.slot.lock().expect("solve queue poisoned");
         let evicted = guard.replace((chain, cut)).map(|(_, prev)| prev);
+        self.occupied.store(true, Ordering::Release);
         self.ready.notify_one();
         evicted
     }
@@ -636,6 +645,7 @@ impl SolveQueue {
         let mut guard = self.slot.lock().expect("solve queue poisoned");
         loop {
             if let Some(item) = guard.take() {
+                self.occupied.store(false, Ordering::Release);
                 return Some(item);
             }
             if stop.is_stopped() {
@@ -669,6 +679,7 @@ struct LiveConsumer {
     decisions_emitted: Arc<AtomicU64>,
     steps: u64,
     last_status_at: Instant,
+    last_prepare_at: Instant,
     last_cut: u64,
     last_books: usize,
     last_zstar_bounds: usize,
@@ -801,7 +812,16 @@ impl StepConsumer for LiveConsumer {
         self.steps += 1;
         self.last_cut = outcome.cut;
         self.last_books = folded.market.book_count();
-        if live && at_head {
+        // classified(measured_machine): check burst-prepare timer every 256 steps to avoid per-tick clock syscalls
+        const BURST_PREPARE_MASK: u64 = 255;
+        let should_prepare = live
+            && (at_head
+                || ((self.steps & BURST_PREPARE_MASK) == 0
+                    && !self.queue.has_pending()
+                    && self.last_prepare_at.elapsed()
+                        >= Duration::from_millis(LIVE_BURST_PREPARE_MS)));
+        if should_prepare {
+            self.last_prepare_at = Instant::now();
             let sem_snap = s1.snapshot();
             let sem_changed = sem_snap.delta.revision != self.last_s1_rev;
             self.last_s1_rev = sem_snap.delta.revision;
@@ -1111,6 +1131,7 @@ fn run_live(args: Vec<String>) -> Result<(), String> {
         decisions_emitted: Arc::clone(&decisions_emitted),
         steps: 0,
         last_status_at: Instant::now(),
+        last_prepare_at: Instant::now(),
         last_cut: 0,
         last_books: 0,
         last_zstar_bounds: 0,
@@ -1651,6 +1672,7 @@ mod tests {
             decisions_emitted: Arc::new(AtomicU64::new(0)),
             steps: 0,
             last_status_at: Instant::now(),
+            last_prepare_at: Instant::now(),
             last_cut: 0,
             last_books: 0,
             last_zstar_bounds: 0,
