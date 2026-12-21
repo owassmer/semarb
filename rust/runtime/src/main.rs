@@ -47,10 +47,10 @@ const USAGE: &str = "usage:\n  \
 [--host ORIGIN=HOST]... [--server CHANNEL=HOST]... [--tws VERSIONS,MINIMUM,CLIENT_ID] \
 [--tws-demand PATH] [--tws-exclude-publisher NAME] [--stop-file PATH] [--floor BYTES] \
 [--blob-dir PATH] [--word PATH] [--thread-cpus ROLE=CPUS;...] [--search-budget-ms MS] \
-[--zstar-checkpoint PATH --zstar-reader-dir PATH [--zstar-device DEV] \
+[--system-one DIR] [--zstar-checkpoint PATH --zstar-reader-dir PATH [--zstar-device DEV] \
 [--zstar-readings-dir PATH] [--zstar-design PATH]...] [--evict-ended|--keep-ended]\n  \
   semarb replay DIRECTORY [--until CUT] [--decide-every N] [--search-budget-ms MS] \
-[--zstar-checkpoint PATH --zstar-reader-dir PATH [--zstar-device DEV] \
+[--system-one DIR] [--zstar-checkpoint PATH --zstar-reader-dir PATH [--zstar-device DEV] \
 [--zstar-readings-dir PATH] [--zstar-design PATH]...] [--evict-ended|--keep-ended]";
 
 #[derive(Clone)]
@@ -141,19 +141,114 @@ const KIB_PER_MIB: f64 = 1024.0;
 // classified(measured_machine): default replay cadence deciding only at final cut when unset
 const DEFAULT_DECIDE_EVERY: u64 = 0;
 
-/// Open `SystemOne` with any manifest + raw-reply witness pinned under `<tape>/system-one/manifest.json`
-/// BEFORE receipt 0 so venue fixing anchors identify immediately.
-fn open_system_one(tape_dir: &Path, blobs: BlobStore) -> Result<SystemOne, String> {
-    let root = tape_dir.join("system-one");
-    let manifest = match fs::symlink_metadata(&root) {
+/// Locate checked-in `deploy/system-one` beside `rows/sources` (or under cwd) when present.
+fn locate_default_system_one_dir() -> Option<PathBuf> {
+    if let Some(sources) = codec::terms::locate_sources_dir() {
+        if let Some(repo_root) = sources.parent().and_then(Path::parent) {
+            let candidate = repo_root.join("deploy/system-one");
+            if candidate.join("manifest.json").is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let local = PathBuf::from("deploy/system-one");
+    if local.join("manifest.json").is_file() {
+        Some(local)
+    } else {
+        None
+    }
+}
+
+/// Pin a System One native edition (`manifest.json` + shard/witness files) into `<tape>/system-one`
+/// before receipt 0 so the tape keeps its exact immutable reader edition across restarts/upgrades.
+/// Fails closed if `<tape>/system-one` already exists with a different `manifest.json` digest.
+fn pin_system_one_dir(tape_dir: &Path, source_dir: &Path) -> Result<PathBuf, String> {
+    let source_manifest = source_dir.join("manifest.json");
+    let (source_digest, _) = tape::sha256::hash_file(&source_manifest)
+        .map_err(|err| format!("{}: {err}", source_manifest.display()))?;
+    let target = tape_dir.join("system-one");
+    let target_manifest = target.join("manifest.json");
+    match fs::symlink_metadata(&target_manifest) {
         Ok(_) => {
-            let path = root.join("manifest.json");
+            let (existing_digest, _) = tape::sha256::hash_file(&target_manifest)
+                .map_err(|err| format!("{}: {err}", target_manifest.display()))?;
+            if existing_digest != source_digest {
+                return Err(format!(
+                    "tape {} is already pinned to system-one edition {}, refusing to switch to {}",
+                    tape_dir.display(),
+                    reading::safetensors::hex(&existing_digest),
+                    reading::safetensors::hex(&source_digest),
+                ));
+            }
+            return Ok(target);
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("{}: {err}", target_manifest.display())),
+    }
+    fs::create_dir_all(&target).map_err(|err| format!("{}: {err}", target.display()))?;
+    for entry in fs::read_dir(source_dir).map_err(|err| format!("{}: {err}", source_dir.display()))? {
+        let entry = entry.map_err(|err| format!("{}: {err}", source_dir.display()))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|err| format!("{}: {err}", entry.path().display()))?;
+        if !file_type.is_file() {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = target.join(entry.file_name());
+        fs::copy(&src_path, &dst_path)
+            .map_err(|err| format!("copy {} -> {}: {err}", src_path.display(), dst_path.display()))?;
+    }
+    let (copied_digest, _) = tape::sha256::hash_file(&target_manifest)
+        .map_err(|err| format!("{}: {err}", target_manifest.display()))?;
+    if copied_digest != source_digest {
+        return Err("system-one manifest changed while pinning into tape".to_owned());
+    }
+    Ok(target)
+}
+
+/// Open `SystemOne` with any manifest + raw-reply witness pinned under `<tape>/system-one/manifest.json`
+/// (or explicitly supplied via `--system-one <DIR>`) BEFORE receipt 0 so venue fixing anchors
+/// identify immediately. Fails closed if both exist with mismatched manifest digests.
+fn open_system_one(
+    tape_dir: &Path,
+    override_dir: Option<&Path>,
+    blobs: BlobStore,
+) -> Result<SystemOne, String> {
+    let tape_root = tape_dir.join("system-one");
+    let tape_manifest = match fs::symlink_metadata(&tape_root) {
+        Ok(_) => {
+            let path = tape_root.join("manifest.json");
             let (digest, _) = tape::sha256::hash_file(&path)
                 .map_err(|err| format!("{}: {err}", path.display()))?;
             Some((path, digest))
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => return Err(format!("{}: {err}", root.display())),
+        Err(err) => return Err(format!("{}: {err}", tape_root.display())),
+    };
+    let manifest = match (tape_manifest, override_dir) {
+        (Some((pinned_path, pinned_digest)), Some(dir)) => {
+            let override_path = dir.join("manifest.json");
+            let (override_digest, _) = tape::sha256::hash_file(&override_path)
+                .map_err(|err| format!("{}: {err}", override_path.display()))?;
+            if pinned_digest != override_digest {
+                return Err(format!(
+                    "tape system-one edition {} conflicts with --system-one {} ({})",
+                    reading::safetensors::hex(&pinned_digest),
+                    dir.display(),
+                    reading::safetensors::hex(&override_digest),
+                ));
+            }
+            Some((pinned_path, pinned_digest))
+        }
+        (Some(pinned), None) => Some(pinned),
+        (None, Some(dir)) => {
+            let path = dir.join("manifest.json");
+            let (digest, _) = tape::sha256::hash_file(&path)
+                .map_err(|err| format!("{}: {err}", path.display()))?;
+            Some((path, digest))
+        }
+        (None, None) => None,
     };
     let version = match &manifest {
         Some((_, id)) => format!("semarb/system-one/{}", reading::safetensors::hex(id)),
@@ -292,7 +387,7 @@ impl StepConsumer for LiveConsumer {
         let s1 = match self.s1.as_mut() {
             Some(existing) => existing,
             None => {
-                let one = open_system_one(&self.tape_dir, self.blobs.clone())?;
+                let one = open_system_one(&self.tape_dir, None, self.blobs.clone())?;
                 let direct = DirectSystemOne::open(one, &folded.view, self.evict_ended)?;
                 self.s1.insert(direct)
             }
@@ -404,6 +499,7 @@ fn run_live(args: Vec<String>) -> Result<(), String> {
     let mut thread_cpus = Plan::default();
     let mut search_budget: Option<Duration> = None;
     let mut evict_ended = true;
+    let mut system_one_dir: Option<PathBuf> = None;
     let mut zstar_builder = ZStarArgsBuilder::default();
 
     while let Some(flag) = it.next() {
@@ -500,6 +596,7 @@ fn run_live(args: Vec<String>) -> Result<(), String> {
                     .map_err(|_| format!("--search-budget-ms {val:?} invalid"))?;
                 search_budget = Some(Duration::from_millis(ms));
             }
+            "--system-one" => system_one_dir = Some(PathBuf::from(val)),
             "--zstar-checkpoint" => zstar_builder.checkpoint = Some(PathBuf::from(val)),
             "--zstar-reader-dir" => zstar_builder.reader_dir = Some(PathBuf::from(val)),
             "--zstar-device" => zstar_builder.device = Some(val),
@@ -535,6 +632,13 @@ fn run_live(args: Vec<String>) -> Result<(), String> {
     };
 
     let zstar_args = zstar_builder.build()?;
+    if let Some(source_dir) = system_one_dir {
+        let _ = pin_system_one_dir(&directory, &source_dir)?;
+    } else if !directory.join("system-one/manifest.json").exists() {
+        if let Some(default_dir) = locate_default_system_one_dir() {
+            let _ = pin_system_one_dir(&directory, &default_dir)?;
+        }
+    }
     let stop = StopSignal::new();
     capture::pinning::supervise(thread_cpus, stop.clone())
         .map_err(|err| format!("start thread placement: {err}"))?;
@@ -606,6 +710,7 @@ struct ReplayOptions {
     decide_every: u64,
     search_budget: Option<Duration>,
     evict_ended: bool,
+    system_one: Option<PathBuf>,
     zstar: Option<ZStarArgs>,
 }
 
@@ -614,7 +719,7 @@ fn replay_tape(opts: ReplayOptions) -> Result<serde_json::Value, String> {
     let blobs = BlobStore::for_tape_dir(&opts.tape_dir);
     let codecs = codec::declared().map_err(|err| format!("declared codecs: {err}"))?;
     let mut fold = Fold::with_blob_store(blobs.clone());
-    let one = open_system_one(&opts.tape_dir, blobs.clone())?;
+    let one = open_system_one(&opts.tape_dir, opts.system_one.as_deref(), blobs.clone())?;
     let mut s1 = DirectSystemOne::open(one, fold.view(), opts.evict_ended)?;
     let mut zstar = match &opts.zstar {
         Some(args) => {
@@ -789,6 +894,7 @@ fn run_replay(args: Vec<String>) -> Result<(), String> {
     let mut decide_every: u64 = DEFAULT_DECIDE_EVERY;
     let mut search_budget: Option<Duration> = None;
     let mut evict_ended = true;
+    let mut system_one: Option<PathBuf> = None;
     let mut zstar_builder = ZStarArgsBuilder::default();
 
     while let Some(flag) = it.next() {
@@ -824,6 +930,7 @@ fn run_replay(args: Vec<String>) -> Result<(), String> {
                     .map_err(|_| format!("--search-budget-ms {val:?} invalid"))?;
                 search_budget = Some(Duration::from_millis(ms));
             }
+            "--system-one" => system_one = Some(PathBuf::from(val)),
             "--zstar-checkpoint" => zstar_builder.checkpoint = Some(PathBuf::from(val)),
             "--zstar-reader-dir" => zstar_builder.reader_dir = Some(PathBuf::from(val)),
             "--zstar-device" => zstar_builder.device = Some(val),
@@ -840,6 +947,7 @@ fn run_replay(args: Vec<String>) -> Result<(), String> {
         decide_every,
         search_budget,
         evict_ended,
+        system_one,
         zstar,
     })?;
     let encoded = serde_json::to_string_pretty(&report)
@@ -954,6 +1062,7 @@ mod tests {
             decide_every: 0,
             search_budget: None,
             evict_ended: false,
+            system_one: None,
             zstar: None,
         })
         .expect("replay run 1");
@@ -963,6 +1072,7 @@ mod tests {
             decide_every: 0,
             search_budget: None,
             evict_ended: false,
+            system_one: None,
             zstar: None,
         })
         .expect("replay run 2");
@@ -1068,5 +1178,50 @@ mod tests {
         };
         assert!(partial.build().is_err());
         assert!(ZStarArgsBuilder::default().build().expect("empty ok").is_none());
+    }
+
+    #[test]
+    fn system_one_pinning_loads_deploy_witness_and_refuses_edition_mismatch() {
+        let source = locate_default_system_one_dir().expect("checked-in deploy/system-one");
+        let dir = env::temp_dir().join(format!(
+            "semarb-s1-pin-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let pinned = pin_system_one_dir(&dir, &source).expect("pin deploy/system-one");
+        assert!(pinned.join("manifest.json").is_file());
+        // Re-pinning the identical edition is idempotent.
+        let _ = pin_system_one_dir(&dir, &source).expect("idempotent re-pin");
+
+        let one = open_system_one(&dir, Some(&source), BlobStore::for_tape_dir(&dir))
+            .expect("open pinned deploy/system-one with witness");
+        assert!(
+            one.document_pin().is_some(),
+            "pinned deploy/system-one must set document_pin"
+        );
+
+        // Adversarial: mismatching edition must fail closed.
+        let other = dir.join("other-edition");
+        fs::create_dir_all(&other).expect("mkdir other");
+        fs::write(other.join("manifest.json"), b"{}").expect("write different manifest");
+        let pin_err = pin_system_one_dir(&dir, &other).expect_err("refuse edition switch");
+        assert!(
+            pin_err.split_whitespace().any(|w| w == "pinned"),
+            "unexpected pin error: {pin_err}"
+        );
+        let open_err = match open_system_one(&dir, Some(&other), BlobStore::for_tape_dir(&dir)) {
+            Ok(_) => panic!("refuse conflicting --system-one override"),
+            Err(err) => err,
+        };
+        assert!(
+            open_err.split_whitespace().any(|w| w == "conflicts"),
+            "unexpected open error: {open_err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
