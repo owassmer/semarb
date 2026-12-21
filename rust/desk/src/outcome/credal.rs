@@ -452,6 +452,55 @@ impl CredalSet {
                     upper,
                 });
             }
+            // For multi-leg (`K >= 2`) reads (including cross-venue pairs spanning separate
+            // single-claim scopes), emit each constituent leg's exact 1-leg TV-ball `(filled, paid)`
+            // cells and size-invariant 1-leg settlement marginals so every leg binds directly
+            // inside its own scope while the `K`-leg settlement marginals couple the scopes jointly.
+            if read.orders.len() > 1 {
+                for (leg_idx, order) in read.orders.iter().enumerate() {
+                    let mut leg_cells: BTreeMap<(bool, bool), Q> = BTreeMap::new();
+                    let mut leg_paid: BTreeMap<bool, Q> = BTreeMap::new();
+                    for (cell, mass) in &read.cells {
+                        let (filled, paid) = cell[leg_idx];
+                        let ce = leg_cells.entry((filled, paid)).or_insert_with(Q::zero);
+                        *ce = ce.add(mass);
+                        let pe = leg_paid.entry(paid).or_insert_with(Q::zero);
+                        *pe = pe.add(mass);
+                    }
+                    for ((filled, paid), mass) in leg_cells {
+                        let lower = mass.sub(&read.radius).max(&Q::zero());
+                        let upper = mass.add(&read.radius).min(&Q::one());
+                        if !lower.is_positive() && upper == Q::one() {
+                            continue;
+                        }
+                        laws.push(Law::Event {
+                            parts: vec![Part {
+                                order: order.clone(),
+                                filled: Some(filled),
+                                paid: Some(paid),
+                            }],
+                            lower,
+                            upper,
+                        });
+                    }
+                    for (paid, mass) in leg_paid {
+                        let lower = mass.sub(&read.radius).max(&Q::zero());
+                        let upper = mass.add(&read.radius).min(&Q::one());
+                        if !lower.is_positive() && upper == Q::one() {
+                            continue;
+                        }
+                        laws.push(Law::Event {
+                            parts: vec![Part {
+                                order: order.clone(),
+                                filled: None,
+                                paid: Some(paid),
+                            }],
+                            lower,
+                            upper,
+                        });
+                    }
+                }
+            }
         }
         Ok(Self { laws })
     }

@@ -662,6 +662,170 @@ pub(super) mod decision {
     }
 
     #[test]
+    fn zstar_cross_venue_two_leg_joint_read_couples_separate_scopes_without_cartesian_merge() {
+        // Two completely separate single-claim scopes on two different funded venues ("kalshi"
+        // and "polymarket-us") with NO System One Gamma merge. Each leg alone at ask = 0.44
+        // (net cost ~0.4575 after Kalshi fee) fails worst-case credal EV under wide radius 0.06
+        // (marginal P(Y_k=T) = 0.50 - 0.06 = 0.44 < 0.4575), yet a single 2-leg cross-venue
+        // `$Z^*$` `JointRead` stating near-complementary joint settlement (`P(F,F) = 0.00 <= 0.06`)
+        // couples the two separate scopes via multi-scope `JointAtom`s and certifies buying BOTH!
+        let (mut s1, mut bankroll, base_leg) = one_take(50);
+        let acct1 = bankroll.pools[0].account.clone();
+        let menu1_raw = s1.menus.remove(0);
+        let lot = menu1_raw.alternatives[1].lots[0].clone();
+
+        let mut leg1 = base_leg.clone().in_account(&acct1);
+        leg1.limit = q(44, 100);
+        let take1 = Alternative::orders(
+            ActKind::Take,
+            vec![leg1.clone()],
+            vec![lot.clone()],
+            Vec::new(),
+        )
+        .unwrap();
+        let menu1 = Menu::build(
+            menu1_raw.cut,
+            menu1_raw.at,
+            menu1_raw.now.clone(),
+            menu1_raw.chain,
+            bankroll.numeraire.clone(),
+            menu1_raw.domain.clone(),
+            menu1_raw.inventory.clone(),
+            Arc::new(Vec::new()),
+            vec![Alternative::hold(), take1],
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+
+        // Scope 2: distinct venue ("polymarket-us") and distinct listing key.
+        let pmus_listing = (b"polymarket-us market".to_vec(), b"eth-15m-alt".to_vec());
+        let pmus_acct = "pmus-acct".to_owned();
+        let mut claim2 = menu1_raw.domain.claims[0].clone();
+        claim2.origin = "polymarket-us".to_owned();
+        claim2.listing = pmus_listing.clone();
+        let domain2 = WorldDomain::compile(vec![claim2], &[], &[]).unwrap();
+        let mut leg2 = base_leg.clone().in_account(&pmus_acct);
+        leg2.origin = "polymarket-us".to_owned();
+        leg2.listing = pmus_listing;
+        leg2.limit = q(44, 100);
+        let take2 = Alternative::orders(
+            ActKind::Take,
+            vec![leg2.clone()],
+            vec![lot],
+            Vec::new(),
+        )
+        .unwrap();
+        let menu2 = Menu::build(
+            menu1_raw.cut,
+            menu1_raw.at,
+            menu1_raw.now.clone(),
+            menu1_raw.chain,
+            bankroll.numeraire.clone(),
+            Arc::new(domain2),
+            menu1_raw.inventory.clone(),
+            Arc::new(Vec::new()),
+            vec![Alternative::hold(), take2],
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+
+        bankroll.pools[0].available_cash = Q::from_u64(1_000);
+        let mut pool2 = bankroll.pools[0].clone();
+        pool2.origin = "polymarket-us".to_owned();
+        pool2.account = pmus_acct;
+        bankroll.pools.push(pool2);
+        let scoped = Scoped {
+            cut: 1,
+            chain: [0; 32],
+            menus: vec![menu1, menu2],
+            refusals: BTreeMap::new(),
+            timing: BTreeMap::new(),
+        };
+
+        // Causally isolated 2-leg cross-venue `$Z^*$` `JointRead` (both `account: None`).
+        let mut o1 = OrderRef::of(&leg1);
+        o1.account = None;
+        o1.closing = false;
+        let mut o2 = OrderRef::of(&leg2);
+        o2.account = None;
+        o2.closing = false;
+
+        // Near-complementary outcomes: (Y1=T, Y2=F) = 0.50, (Y1=F, Y2=T) = 0.50, both fill whole.
+        // Under TV radius 0.05 (at ask=0.44, net cost ~0.4575 after Kalshi fee):
+        // - Uncoupled solo legs: P(F=T,Y=T) >= 0.45, P(Y=F) <= 0.55 => EV = 0.45*0.5425 - 0.55*0.4575 = -0.0075 < 0 (REFUSED!)
+        // - Coupled 2-leg JointRead: multi-scope JointAtom enforces P(Y1=F,Y2=F) <= 0.05, so
+        //   P(Y1=F)+P(Y2=F) <= 1.05 => pair EV >= 0.90*0.5425 - 1.05*0.4575 = +0.0079 > 0 (CERTIFIED!)
+        let mut cells: Vec<(Vec<(bool, bool)>, Q)> = Vec::new();
+        for f1 in [false, true] {
+            for y1 in [false, true] {
+                for f2 in [false, true] {
+                    for y2 in [false, true] {
+                        let mass = match (f1, y1, f2, y2) {
+                            (true, true, true, false) | (true, false, true, true) => q(50, 100),
+                            _ => Q::zero(),
+                        };
+                        cells.push((vec![(f1, y1), (f2, y2)], mass));
+                    }
+                }
+            }
+        }
+        let joint_read = JointRead {
+            cut: 1,
+            orders: vec![o1.clone(), o2.clone()],
+            cells,
+            radius: q(5, 100),
+        };
+        let laws = CredalSet::from_reads(&[joint_read], 1).unwrap();
+
+        // Control 1 (proves cross-scope coupling is load-bearing!): each leg alone with its own
+        // 1-leg marginal cannot beat Hold under radius 0.05.
+        let solo_read = |order: OrderRef| JointRead {
+            cut: 1,
+            orders: vec![order],
+            cells: vec![
+                (vec![(true, true)], q(50, 100)),
+                (vec![(true, false)], q(50, 100)),
+                (vec![(false, true)], Q::zero()),
+                (vec![(false, false)], Q::zero()),
+            ],
+            radius: q(5, 100),
+        };
+        let solo_laws = CredalSet::from_reads(&[solo_read(o1), solo_read(o2)], 1).unwrap();
+        let uncoupled = super::super::joint::decide_priced(
+            &scoped,
+            &bankroll,
+            &solo_laws,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(
+            uncoupled.decision.tier.is_none(),
+            "without cross-scope joint coupling, neither 50% leg beats ask=0.44+fee under radius 0.06"
+        );
+
+        // Positive control: the SINGLE 2-leg cross-venue JointRead couples both separate scopes
+        // via multi-scope `JointAtom`s and certifies buying BOTH legs!
+        let coupled = super::super::joint::decide_priced(
+            &scoped,
+            &bankroll,
+            &laws,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            coupled.decision.tier,
+            Some(Tier::CredalGrowth),
+            "2-leg cross-venue Z* JointRead must certify hedged pair across separate scopes"
+        );
+        assert!(
+            coupled.decision.units[0].is_positive() && coupled.decision.units[1].is_positive(),
+            "must take BOTH Kalshi and PMUS legs jointly"
+        );
+    }
+
+    #[test]
     fn passive_quote_coordinates_follow_the_admitted_batch() {
         let (scoped, _, _) = one_quote(10);
         let batch = &scoped.menus[0].alternatives;

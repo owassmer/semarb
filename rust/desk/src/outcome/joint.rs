@@ -1654,6 +1654,105 @@ fn world_events<'a, 'law>(
             Law::Combination { output, legs, allowed_misses } => {
                 relations.push((output, legs, allowed_misses));
             }
+            Law::Event {
+                parts,
+                lower,
+                upper,
+            } if parts.len() > 1
+                && parts.iter().all(|p| p.filled.is_none() && p.paid.is_some()) =>
+            {
+                // Multi-leg settlement marginal emitted by a `K >= 2` `$Z^*$` `JointRead`: lower
+                // directly into world-level `rows.terms` / multi-scope `JointAtom`s so cross-venue
+                // pairs in separate single-claim scopes share exact joint correlation without
+                // requiring a Cartesian scope merge.
+                let mut by_scope: BTreeMap<usize, Vec<(usize, bool, bool)>> = BTreeMap::new();
+                let mut all_present = true;
+                for part in parts {
+                    let Some(paid) = part.paid else {
+                        all_present = false;
+                        break;
+                    };
+                    let mut matched_part = false;
+                    if let Some(locs) = by_listing.get(&part.order.listing) {
+                        for &(s, i) in locs {
+                            let claim = &scope_domain(scoped, refined, s).claims[i];
+                            if claim.origin == part.order.origin {
+                                by_scope.entry(s).or_default().push((i, part.order.buy, paid));
+                                matched_part = true;
+                            }
+                        }
+                    }
+                    if !matched_part {
+                        all_present = false;
+                        break;
+                    }
+                }
+                if !all_present || by_scope.is_empty() {
+                    continue;
+                }
+                let mut tests = Vec::with_capacity(by_scope.len());
+                for (s, checks) in &by_scope {
+                    budget.check()?;
+                    let domain = scope_domain(scoped, refined, *s);
+                    let mut worlds = Vec::new();
+                    for (w, pt) in domain.worlds.iter().enumerate() {
+                        let mut holds = true;
+                        for &(i, buy, want_paid) in checks {
+                            let is_paid = match &pt.resolutions[i] {
+                                Resolution::Determined(unit) => {
+                                    let side = if buy {
+                                        exact::schema::Side::Buy
+                                    } else {
+                                        exact::schema::Side::Sell
+                                    };
+                                    domain.claims[i]
+                                        .settlement
+                                        .pay(side, &Q::one(), unit)
+                                        .map_err(BuildError::Invalid)?
+                                        .is_positive()
+                                }
+                                Resolution::Pending | Resolution::VoidRefund => false,
+                            };
+                            if is_paid != want_paid {
+                                holds = false;
+                                break;
+                            }
+                        }
+                        if holds {
+                            worlds.push(w);
+                        }
+                    }
+                    tests.push(WorldTest { scope: *s, worlds });
+                }
+                for &s in by_scope.keys() {
+                    needed.insert(s);
+                }
+                let mut bind = |bound: Q, coefficient: Q| {
+                    let row = rows.row(bound);
+                    if let [test] = tests.as_slice() {
+                        for &world in &test.worlds {
+                            rows.terms.entry(test.scope).or_default().push(FactoredTerm {
+                                row,
+                                world,
+                                legs: Vec::new(),
+                                coefficient: coefficient.clone(),
+                            });
+                        }
+                    } else {
+                        atoms.push(JointAtom {
+                            row,
+                            coefficient,
+                            tests: tests.clone(),
+                        });
+                    }
+                };
+                if lower.is_positive() {
+                    bind(lower.clone(), Q::one());
+                }
+                if upper.compare(&Q::one()) == Cmp::Less {
+                    bind(upper.neg(), Q::one().neg());
+                }
+            }
             Law::Event { .. }
             | Law::Accrual(_)
             | Law::ConditionalFill { .. }

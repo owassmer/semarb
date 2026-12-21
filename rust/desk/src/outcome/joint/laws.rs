@@ -505,6 +505,25 @@ impl<'a> LawBook<'a> {
                     }
                 }
             }
+            Law::Event { parts, .. }
+                if parts.len() > 1
+                    && parts.iter().all(|p| p.filled.is_none() && p.paid.is_some()) =>
+            {
+                if let Some(ref so) = self.scope_origins {
+                    if !parts.iter().all(|p| so.origins.contains(&p.order.origin)) {
+                        return false;
+                    }
+                }
+                if let Some(ref sc) = self.scope_claims {
+                    if !parts.iter().all(|p| {
+                        sc.by_origin
+                            .get(p.order.origin.as_str())
+                            .is_some_and(|keys| keys.contains(&p.order.listing))
+                    }) {
+                        return false;
+                    }
+                }
+            }
             Law::Combination { .. }
             | Law::Event { .. }
             | Law::Contact { .. }
@@ -741,8 +760,14 @@ impl<'a> Index<'a> {
         let mut index = |key| self.orders.entry(key).or_default().push((id, law));
         match law {
             Law::Event { parts, .. } => {
-                for part in parts {
-                    index(part.order.key());
+                if parts.len() > 1
+                    && parts.iter().all(|p| p.filled.is_none() && p.paid.is_some())
+                {
+                    self.settlement.push((id, law));
+                } else {
+                    for part in parts {
+                        index(part.order.key());
+                    }
                 }
             }
             Law::Accrual(accrual) => index(accrual.order.key()),
