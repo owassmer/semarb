@@ -17,6 +17,7 @@ impl Encoded for Index {
     fn encode(&self, out: &mut Vec<u8>) {
         let Index {
             pin,
+            live_enabled: _,
             model: _,
             roles: _,
             shards: _,

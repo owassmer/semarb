@@ -28,13 +28,16 @@ use capture::{run_with_one_view, CaptureConfig, StopSignal, TwsConfig};
 use desk::engine::{DecisionOutput, Engine, PreparedCut};
 use desk::outcome::forecast::calibration::Design;
 use desk::outcome::forecast::direct::{
-    AsyncDirectZStar, DirectZStar, DirectZStarConfig, PUBLICATIONS_FILE,
+    AsyncDirectZStar, DirectZStar, DirectZStarConfig, JointCandidate, JointLegCandidate,
+    PUBLICATIONS_FILE,
 };
 use desk::outcome::forecast::reader::parse_designs;
 use intake::guards::GuardBook;
 use intake::{Fold, FoldOutcome};
-use reading::semantic::direct::DirectSystemOne;
+use reading::semantic::direct::{DirectSystemOne, SemanticSnapshot};
+use reading::semantic::egraph::JointFactor;
 use reading::semantic::live::SystemOne;
+use reading::semantic::native::live_reader::{AsyncLiveReader, LiveNativeReader};
 use serde_json::json;
 use tape::blob::BlobStore;
 use tape::record::Envelope;
@@ -50,10 +53,10 @@ const USAGE: &str = "usage:\n  \
 [--host ORIGIN=HOST]... [--server CHANNEL=HOST]... [--tws VERSIONS,MINIMUM,CLIENT_ID] \
 [--tws-demand PATH] [--tws-exclude-publisher NAME] [--stop-file PATH] [--floor BYTES] \
 [--blob-dir PATH] [--word PATH] [--thread-cpus ROLE=CPUS;...] [--search-budget-ms MS] \
-[--system-one DIR] [--zstar-checkpoint PATH --zstar-reader-dir PATH [--zstar-device DEV] \
+[--system-one DIR] [--reader-dir PATH] [--zstar-checkpoint PATH --zstar-reader-dir PATH [--zstar-device DEV] \
 [--zstar-readings-dir PATH] [--zstar-design PATH]...] [--evict-ended|--keep-ended]\n  \
   semarb replay DIRECTORY [--until CUT] [--decide-every N] [--search-budget-ms MS] \
-[--system-one DIR] [--zstar-checkpoint PATH --zstar-reader-dir PATH [--zstar-device DEV] \
+[--system-one DIR] [--reader-dir PATH] [--zstar-checkpoint PATH --zstar-reader-dir PATH [--zstar-device DEV] \
 [--zstar-readings-dir PATH] [--zstar-design PATH]...] [--evict-ended|--keep-ended]";
 
 #[derive(Clone)]
@@ -109,12 +112,82 @@ fn load_zstar_designs(paths: &[PathBuf]) -> Result<Vec<Design>, String> {
     Ok(designs)
 }
 
+/// Stage any missing assay evidence blobs referenced by `designs` from sibling files beside
+/// each `--zstar-design` file using exact SHA-256 content addressing. If an evidence digest is
+/// already verified in `blobs` nothing is written; if no sibling file matches the exact SHA-256,
+/// downstream `Ledger::authorize_designs` fails closed.
+fn seed_zstar_design_evidence(
+    blobs: &BlobStore,
+    designs: &[Design],
+    design_paths: &[PathBuf],
+) -> Result<(), String> {
+    let mut missing: std::collections::BTreeSet<[u8; 32]> = std::collections::BTreeSet::new();
+    for design in designs {
+        let digest = design.evidence_sha256;
+        if blobs.get_verified(&digest).is_err() {
+            missing.insert(digest);
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut dirs: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    for path in design_paths {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                dirs.insert(parent.to_path_buf());
+            }
+        }
+    }
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok((digest, _)) = tape::sha256::hash_file(&path) else {
+                continue;
+            };
+            if missing.remove(&digest) {
+                let bytes = fs::read(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+                let stored = blobs
+                    .put(&bytes)
+                    .map_err(|err| format!("stage design evidence {}: {err}", path.display()))?;
+                if stored != digest {
+                    return Err(format!(
+                        "design evidence {} changed during staging",
+                        path.display()
+                    ));
+                }
+                if missing.is_empty() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn build_zstar_config(
     tape_dir: &Path,
     tape_id: [u8; 32],
+    blobs: &BlobStore,
     args: &ZStarArgs,
 ) -> Result<DirectZStarConfig, String> {
     let designs = load_zstar_designs(&args.design_paths)?;
+    seed_zstar_design_evidence(blobs, &designs, &args.design_paths)?;
     let mut cfg = DirectZStarConfig::default_live(
         tape_id,
         args.reader_dir.clone(),
@@ -133,7 +206,7 @@ fn open_direct_zstar(
     blobs: BlobStore,
     args: &ZStarArgs,
 ) -> Result<DirectZStar, String> {
-    let cfg = build_zstar_config(tape_dir, tape_id, args)?;
+    let cfg = build_zstar_config(tape_dir, tape_id, &blobs, args)?;
     DirectZStar::open(cfg, blobs)
 }
 
@@ -143,7 +216,7 @@ fn spawn_async_zstar(
     blobs: BlobStore,
     args: &ZStarArgs,
 ) -> Result<AsyncDirectZStar, String> {
-    let cfg = build_zstar_config(tape_dir, tape_id, args)?;
+    let cfg = build_zstar_config(tape_dir, tape_id, &blobs, args)?;
     AsyncDirectZStar::spawn(cfg, blobs)
 }
 
@@ -164,6 +237,162 @@ const SOLVER_WAIT_MS: u64 = 100;
 const KIB_PER_MIB: f64 = 1024.0;
 // classified(measured_machine): default replay cadence deciding only at final cut when unset
 const DEFAULT_DECIDE_EVERY: u64 = 0;
+// classified(measured_machine): cap per-step coupled live candidates handed to DirectZStar::request_live_candidates
+const MAX_COUPLED_CANDIDATES_PER_STEP: usize = 16;
+
+#[derive(Clone, Copy)]
+struct LiveBookLeg<'a> {
+    origin: &'a str,
+    cell: &'a view::market::Cell,
+    has_bid: bool,
+    has_ask: bool,
+}
+
+/// Collect prioritized live single- and 2-leg cross-venue/coupled `JointCandidate`s from
+/// System One's lowered `factors` and `credal_factors` for claims with active executable books
+/// touched on this transition (or newly lowered when `sem_changed` is true).
+fn live_coupled_candidates(
+    folded: &view::Folded,
+    sem_snap: &SemanticSnapshot,
+    events: &[view::Event],
+    sem_changed: bool,
+) -> Vec<JointCandidate> {
+    let mut touched_books: std::collections::HashSet<(&[u8], &[u8])> =
+        std::collections::HashSet::new();
+    for ev in events {
+        if let view::Event::BookSnapshot { listing, .. }
+        | view::Event::BookUpdates { listing, .. } = ev
+        {
+            let id = listing.id();
+            touched_books.insert((id.registry(), id.code()));
+        }
+    }
+    if touched_books.is_empty() && !sem_changed {
+        return Vec::new();
+    }
+    if sem_snap.lowered.factors.is_empty() && sem_snap.lowered.credal_factors.is_empty() {
+        return Vec::new();
+    }
+    // Index active executable books by `(registry_bytes, code_bytes)` once for O(1) factor lookup.
+    let mut live_books: std::collections::HashMap<(&[u8], &[u8]), LiveBookLeg<'_>> =
+        std::collections::HashMap::new();
+    for cell in folded.market.cells() {
+        let Some(book) = cell.book.as_ref() else {
+            continue;
+        };
+        let has_bid = !book.bids.is_empty();
+        let has_ask = !book.asks.is_empty();
+        if !has_bid && !has_ask {
+            continue;
+        }
+        let id = cell.listing.id();
+        live_books.insert(
+            (id.registry(), id.code()),
+            LiveBookLeg {
+                origin: cell.origin.as_str(),
+                cell,
+                has_bid,
+                has_ask,
+            },
+        );
+    }
+    if live_books.is_empty() {
+        return Vec::new();
+    }
+
+    let buy = view::OrderIntent::BuyLong.yes_side();
+    let sell = view::OrderIntent::SellLong.yes_side();
+    let mut cross_factors: Vec<&JointFactor> = Vec::new();
+    let mut same_factors: Vec<&JointFactor> = Vec::new();
+    for factor in sem_snap
+        .lowered
+        .factors
+        .iter()
+        .chain(&sem_snap.lowered.credal_factors)
+    {
+        // classified(wire_fact): coupled factor requires at least two claims
+        if factor.claims.len() < 2 {
+            continue;
+        }
+        if !sem_changed
+            && !factor
+                .claims
+                .iter()
+                .any(|c| touched_books.contains(&(c.registry.as_bytes(), c.code.as_bytes())))
+        {
+            continue;
+        }
+        let is_cross = factor
+            .claims
+            .first()
+            .is_some_and(|first| factor.claims.iter().any(|c| c.registry != first.registry));
+        if is_cross {
+            cross_factors.push(factor);
+        } else {
+            same_factors.push(factor);
+        }
+    }
+
+    let mut out = Vec::new();
+    for factor in cross_factors.into_iter().chain(same_factors) {
+        if out.len() >= MAX_COUPLED_CANDIDATES_PER_STEP {
+            break;
+        }
+        let mut live_legs: Vec<LiveBookLeg<'_>> = Vec::new();
+        for claim in &factor.claims {
+            if let Some(&entry) = live_books.get(&(claim.registry.as_bytes(), claim.code.as_bytes()))
+            {
+                live_legs.push(entry);
+            }
+        }
+        // classified(wire_fact): coupled live pair requires at least two live books
+        if live_legs.len() < 2 {
+            continue;
+        }
+        // Emit explicit directional 2-leg pairs across the first two live legs (prioritizing
+        // cross-origin pairs when present) so Buy/Sell arbitrage directions are priced without bias.
+        let mut pair_idx = (0usize, 1usize);
+        for (i, a) in live_legs.iter().enumerate() {
+            if let Some(j) = live_legs
+                .iter()
+                .enumerate()
+                .skip(i + 1)
+                .find_map(|(j, b)| (b.origin != a.origin).then_some(j))
+            {
+                pair_idx = (i, j);
+                break;
+            }
+        }
+        let a = live_legs[pair_idx.0];
+        let b = live_legs[pair_idx.1];
+        let leg = |entry: LiveBookLeg<'_>, side| JointLegCandidate {
+            origin: entry.origin.to_owned(),
+            listing: entry.cell.listing.clone(),
+            side,
+            immediate: None,
+            post_only: None,
+        };
+        if a.has_ask && b.has_bid && out.len() < MAX_COUPLED_CANDIDATES_PER_STEP {
+            out.push(JointCandidate {
+                legs: vec![leg(a, buy), leg(b, sell)],
+                horizon_ns: None,
+            });
+        }
+        if a.has_bid && b.has_ask && out.len() < MAX_COUPLED_CANDIDATES_PER_STEP {
+            out.push(JointCandidate {
+                legs: vec![leg(a, sell), leg(b, buy)],
+                horizon_ns: None,
+            });
+        }
+        if a.has_ask && b.has_ask && out.len() < MAX_COUPLED_CANDIDATES_PER_STEP {
+            out.push(JointCandidate {
+                legs: vec![leg(a, buy), leg(b, buy)],
+                horizon_ns: None,
+            });
+        }
+    }
+    out
+}
 
 /// Locate checked-in `deploy/system-one` beside `rows/sources` (or under cwd) when present.
 fn locate_default_system_one_dir() -> Option<PathBuf> {
@@ -231,9 +460,27 @@ fn pin_system_one_dir(tape_dir: &Path, source_dir: &Path) -> Result<PathBuf, Str
     Ok(target)
 }
 
+/// Resolve the live GLiNER2.5 reader directory from explicit `--reader-dir`, shared
+/// `--zstar-reader-dir`, or `SEMARB_READER_DIR` env var.
+fn resolve_reader_dir(
+    explicit: Option<PathBuf>,
+    zstar: Option<&ZStarArgs>,
+) -> Option<PathBuf> {
+    if let Some(dir) = explicit {
+        return Some(dir);
+    }
+    if let Some(args) = zstar {
+        return Some(args.reader_dir.clone());
+    }
+    match env::var("SEMARB_READER_DIR") {
+        Ok(path) if !path.trim().is_empty() => Some(PathBuf::from(path)),
+        Ok(_) | Err(_) => None,
+    }
+}
+
 /// Open `SystemOne` with any manifest + raw-reply witness pinned under `<tape>/system-one/manifest.json`
 /// (or explicitly supplied via `--system-one <DIR>`) BEFORE receipt 0 so venue fixing anchors
-/// identify immediately. Fails closed if both exist with mismatched manifest digests.
+/// identify immediately. Fails closed if both manifest locations exist with mismatched digests.
 fn open_system_one(
     tape_dir: &Path,
     override_dir: Option<&Path>,
@@ -391,7 +638,9 @@ struct LiveConsumer {
     tape_dir: PathBuf,
     blobs: BlobStore,
     evict_ended: bool,
+    live_reader: Option<Arc<LiveNativeReader>>,
     s1: Option<DirectSystemOne>,
+    last_s1_rev: u64,
     zstar_args: Option<ZStarArgs>,
     zstar: Option<AsyncDirectZStar>,
     engine: Engine,
@@ -413,7 +662,10 @@ impl StepConsumer for LiveConsumer {
             Some(existing) => existing,
             None => {
                 let one = open_system_one(&self.tape_dir, None, self.blobs.clone())?;
-                let direct = DirectSystemOne::open(one, &folded.view, self.evict_ended)?;
+                let mut direct = DirectSystemOne::open(one, &folded.view, self.evict_ended)?;
+                if let Some(reader) = &self.live_reader {
+                    direct = direct.with_live_reader(AsyncLiveReader::spawn(Arc::clone(reader))?);
+                }
                 self.s1.insert(direct)
             }
         };
@@ -440,6 +692,20 @@ impl StepConsumer for LiveConsumer {
         self.engine.observe_step(env, folded, outcome)?;
         if live && at_head {
             let sem_snap = s1.snapshot();
+            let sem_changed = sem_snap.delta.revision != self.last_s1_rev;
+            self.last_s1_rev = sem_snap.delta.revision;
+            if let Some(zstar) = self.zstar.as_mut() {
+                let candidates =
+                    live_coupled_candidates(folded, &sem_snap, &outcome.events, sem_changed);
+                if !candidates.is_empty() {
+                    let _ = zstar.request_live_candidates(
+                        folded,
+                        &candidates,
+                        &outcome.transition,
+                        chain,
+                    )?;
+                }
+            }
             let issued = view::Stamp {
                 wall_ns: env.stamp.wall_ns,
                 monotonic_ns: env.stamp.monotonic_ns,
@@ -532,6 +798,7 @@ fn run_live(args: Vec<String>) -> Result<(), String> {
     let mut search_budget: Option<Duration> = None;
     let mut evict_ended = true;
     let mut system_one_dir: Option<PathBuf> = None;
+    let mut reader_dir: Option<PathBuf> = None;
     let mut zstar_builder = ZStarArgsBuilder::default();
 
     while let Some(flag) = it.next() {
@@ -629,6 +896,7 @@ fn run_live(args: Vec<String>) -> Result<(), String> {
                 search_budget = Some(Duration::from_millis(ms));
             }
             "--system-one" => system_one_dir = Some(PathBuf::from(val)),
+            "--reader-dir" => reader_dir = Some(PathBuf::from(val)),
             "--zstar-checkpoint" => zstar_builder.checkpoint = Some(PathBuf::from(val)),
             "--zstar-reader-dir" => zstar_builder.reader_dir = Some(PathBuf::from(val)),
             "--zstar-device" => zstar_builder.device = Some(val),
@@ -664,6 +932,13 @@ fn run_live(args: Vec<String>) -> Result<(), String> {
     };
 
     let zstar_args = zstar_builder.build()?;
+    let live_reader = match resolve_reader_dir(reader_dir, zstar_args.as_ref()) {
+        Some(dir) => Some(Arc::new(
+            LiveNativeReader::load(&dir)
+                .map_err(|err| format!("load System One live reader {}: {err}", dir.display()))?,
+        )),
+        None => None,
+    };
     if let Some(source_dir) = system_one_dir {
         let _ = pin_system_one_dir(&directory, &source_dir)?;
     } else if !directory.join("system-one/manifest.json").exists() {
@@ -685,7 +960,9 @@ fn run_live(args: Vec<String>) -> Result<(), String> {
         tape_dir: directory.clone(),
         blobs,
         evict_ended,
+        live_reader,
         s1: None,
+        last_s1_rev: 0,
         zstar_args,
         zstar: None,
         engine,
@@ -743,6 +1020,7 @@ struct ReplayOptions {
     search_budget: Option<Duration>,
     evict_ended: bool,
     system_one: Option<PathBuf>,
+    reader_dir: Option<PathBuf>,
     zstar: Option<ZStarArgs>,
 }
 
@@ -751,8 +1029,18 @@ fn replay_tape(opts: ReplayOptions) -> Result<serde_json::Value, String> {
     let blobs = BlobStore::for_tape_dir(&opts.tape_dir);
     let codecs = codec::declared().map_err(|err| format!("declared codecs: {err}"))?;
     let mut fold = Fold::with_blob_store(blobs.clone());
+    let live_reader = match resolve_reader_dir(opts.reader_dir.clone(), opts.zstar.as_ref()) {
+        Some(dir) => Some(Arc::new(
+            LiveNativeReader::load(&dir)
+                .map_err(|err| format!("load System One live reader {}: {err}", dir.display()))?,
+        )),
+        None => None,
+    };
     let one = open_system_one(&opts.tape_dir, opts.system_one.as_deref(), blobs.clone())?;
     let mut s1 = DirectSystemOne::open(one, fold.view(), opts.evict_ended)?;
+    if let Some(reader) = live_reader {
+        s1 = s1.with_live_reader(AsyncLiveReader::spawn(reader)?);
+    }
     let mut zstar = match &opts.zstar {
         Some(args) => {
             let tape_id = desk::source_epoch(&opts.tape_dir)?;
@@ -781,6 +1069,7 @@ fn replay_tape(opts: ReplayOptions) -> Result<serde_json::Value, String> {
     let mut last_islands: Vec<serde_json::Value> = Vec::new();
     let mut peak_market_books: usize = 0;
     let mut decided_before_stop = false;
+    let mut last_s1_rev: u64 = 0;
 
     while let Some(env) = reader
         .read_next()
@@ -814,6 +1103,19 @@ fn replay_tape(opts: ReplayOptions) -> Result<serde_json::Value, String> {
         s1.apply_step(fold.view(), outcome.cut, &outcome.events)?;
         if let Some(z) = zstar.as_mut() {
             let _ = z.observe_step(&env, fold.folded(), &outcome, chain, true)?;
+            let sem_snap = s1.snapshot();
+            let sem_changed = sem_snap.delta.revision != last_s1_rev;
+            last_s1_rev = sem_snap.delta.revision;
+            let candidates =
+                live_coupled_candidates(fold.folded(), &sem_snap, &outcome.events, sem_changed);
+            if !candidates.is_empty() {
+                let _ = z.request_live_candidates(
+                    fold.folded(),
+                    &candidates,
+                    &outcome.transition,
+                    chain,
+                )?;
+            }
         }
         engine.observe_step(&env, fold.folded(), &outcome)?;
         last_stamp = view::Stamp {
@@ -843,7 +1145,23 @@ fn replay_tape(opts: ReplayOptions) -> Result<serde_json::Value, String> {
         }
     }
 
+    let _ = s1.flush_live_reader(fold.view())?;
     let sem_snap = s1.snapshot();
+    let live_reader_json = s1.live_reader_stats().map(|st| {
+        json!({
+            "docs_queued": st.docs_queued,
+            "docs_completed": st.docs_completed,
+            "inlines_queued": st.inlines_queued,
+            "inlines_completed": st.inlines_completed,
+            "weighs_queued": st.weighs_queued,
+            "weighs_completed": st.weighs_completed,
+            "listings_embedded": st.listings_embedded,
+            "pairs_scored": st.pairs_scored,
+            "pairs_coupled": st.pairs_coupled,
+            "errors": st.errors,
+        })
+    });
+    let cv_stats = s1.cross_venue_stats();
     if records > 0 && !decided_before_stop {
         let bounds = match zstar.as_ref() {
             Some(z) => z.active_bounds(fold.folded(), last_stamp.monotonic_ns),
@@ -914,6 +1232,14 @@ fn replay_tape(opts: ReplayOptions) -> Result<serde_json::Value, String> {
             "explained_constructions": sem_snap.census.explained_constructions,
             "unexplained_constructions": sem_snap.census.unexplained_constructions,
             "refuted_kinds": sem_snap.census.refuted_kinds,
+            "live_reader": live_reader_json,
+            "cross_venue": {
+                "indexed_listings": cv_stats.indexed_listings,
+                "links": cv_stats.links,
+                "resolved_pairs": cv_stats.resolved_pairs,
+                "disagreements": cv_stats.disagreements,
+                "oracle_bands": cv_stats.oracle_bands,
+            },
         },
         "zstar": zstar_json,
         "engine_census": engine.census(),
@@ -932,6 +1258,7 @@ fn run_replay(args: Vec<String>) -> Result<(), String> {
     let mut search_budget: Option<Duration> = None;
     let mut evict_ended = true;
     let mut system_one: Option<PathBuf> = None;
+    let mut reader_dir: Option<PathBuf> = None;
     let mut zstar_builder = ZStarArgsBuilder::default();
 
     while let Some(flag) = it.next() {
@@ -968,6 +1295,7 @@ fn run_replay(args: Vec<String>) -> Result<(), String> {
                 search_budget = Some(Duration::from_millis(ms));
             }
             "--system-one" => system_one = Some(PathBuf::from(val)),
+            "--reader-dir" => reader_dir = Some(PathBuf::from(val)),
             "--zstar-checkpoint" => zstar_builder.checkpoint = Some(PathBuf::from(val)),
             "--zstar-reader-dir" => zstar_builder.reader_dir = Some(PathBuf::from(val)),
             "--zstar-device" => zstar_builder.device = Some(val),
@@ -985,6 +1313,7 @@ fn run_replay(args: Vec<String>) -> Result<(), String> {
         search_budget,
         evict_ended,
         system_one,
+        reader_dir,
         zstar,
     })?;
     let encoded = serde_json::to_string_pretty(&report)
@@ -1100,6 +1429,7 @@ mod tests {
             search_budget: None,
             evict_ended: false,
             system_one: None,
+            reader_dir: None,
             zstar: None,
         })
         .expect("replay run 1");
@@ -1110,6 +1440,7 @@ mod tests {
             search_budget: None,
             evict_ended: false,
             system_one: None,
+            reader_dir: None,
             zstar: None,
         })
         .expect("replay run 2");
@@ -1161,7 +1492,9 @@ mod tests {
             tape_dir: dir.clone(),
             blobs: blobs.clone(),
             evict_ended: false,
+            live_reader: None,
             s1: None,
+            last_s1_rev: 0,
             zstar_args: None,
             zstar: None,
             engine: Engine::new(blobs).expect("engine"),

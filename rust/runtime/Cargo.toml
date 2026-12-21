@@ -19,7 +19,7 @@ codec = { path = "../codec" }
 desk = { path = "../desk" }
 intake = { path = "../intake" }
 mimalloc = "0.1.52"
-reading = { path = "../reading", default-features = false }
+reading = { path = "../reading" }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 tape = { path = "../tape" }
 view = { path = "../view" }

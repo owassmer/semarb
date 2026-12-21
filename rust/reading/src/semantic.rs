@@ -21,6 +21,7 @@
 //!   semantic equivalence / intervention contrast.
 
 pub(crate) mod claim_table;
+pub mod cross_venue;
 pub mod depends;
 pub mod determination;
 pub mod direct;

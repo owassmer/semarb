@@ -4346,6 +4346,65 @@ fn evaluate_side_on_axis(
 
 /// Exact joint resolution rows over two distinct coordinate classes coupled by a binary
 /// `SemanticWall` predicate `predicate(x0, x1) > 0` (such as `running_max >= point_fixing`).
+fn wall_binary_offsets(expr: &ValueExpr, out: &mut Vec<Q>) {
+    fn collect_term_consts(expr: &ValueExpr, out: &mut Vec<Q>) {
+        match expr {
+            ValueExpr::Const { value } => {
+                if !value.is_zero() {
+                    out.push(value.clone());
+                }
+            }
+            ValueExpr::Input { .. } => {}
+            ValueExpr::Neg { a } | ValueExpr::Round { a, .. } => collect_term_consts(a, out),
+            ValueExpr::Add { a, b }
+            | ValueExpr::Mul { a, b }
+            | ValueExpr::Least { a, b }
+            | ValueExpr::Greatest { a, b } => {
+                collect_term_consts(a, out);
+                collect_term_consts(b, out);
+            }
+            ValueExpr::DivOr { a, b, otherwise } => {
+                collect_term_consts(a, out);
+                collect_term_consts(b, out);
+                collect_term_consts(otherwise, out);
+            }
+            ValueExpr::IfLe {
+                a,
+                b,
+                when_le,
+                otherwise,
+            } => {
+                collect_term_consts(a, out);
+                collect_term_consts(b, out);
+                collect_term_consts(when_le, out);
+                collect_term_consts(otherwise, out);
+            }
+        }
+    }
+    match expr {
+        ValueExpr::IfLe {
+            a,
+            b,
+            when_le,
+            otherwise,
+        } => {
+            collect_term_consts(a, out);
+            collect_term_consts(b, out);
+            wall_binary_offsets(when_le, out);
+            wall_binary_offsets(otherwise, out);
+        }
+        ValueExpr::Const { .. }
+        | ValueExpr::Input { .. }
+        | ValueExpr::Neg { .. }
+        | ValueExpr::Add { .. }
+        | ValueExpr::Mul { .. }
+        | ValueExpr::DivOr { .. }
+        | ValueExpr::Least { .. }
+        | ValueExpr::Greatest { .. }
+        | ValueExpr::Round { .. } => {}
+    }
+}
+
 fn binary_wall_rows(
     claims: &[LoweredClaim],
     left_members: &[usize],
@@ -4362,9 +4421,25 @@ fn binary_wall_rows(
         Ok(s) => s,
         Err(why) => return Ok(Err(why)),
     };
-    let mut axis_knots = Vec::with_capacity(left_side.knots.len() + right_side.knots.len() + 1);
+    let mut offsets = Vec::new();
+    wall_binary_offsets(predicate, &mut offsets);
+    offsets.sort_by(order_q);
+    offsets.dedup();
+    let mut axis_knots = Vec::with_capacity(
+        (left_side.knots.len() + right_side.knots.len()) * (1 + offsets.len() * 2) + 1,
+    );
     axis_knots.extend(left_side.knots.iter().cloned());
     axis_knots.extend(right_side.knots.iter().cloned());
+    for offset in &offsets {
+        for k in &left_side.knots {
+            axis_knots.push(k.add(offset));
+            axis_knots.push(k.sub(offset));
+        }
+        for k in &right_side.knots {
+            axis_knots.push(k.add(offset));
+            axis_knots.push(k.sub(offset));
+        }
+    }
     axis_knots.push(Q::zero());
     axis_knots.sort_by(order_q);
     axis_knots.dedup();
@@ -5755,6 +5830,131 @@ mod tests {
         assert_eq!(
             missing.unlowered.as_slice(),
             &[(obs, Unlowered::UnwrittenSlot(port_name(Port::IsSlot(0))))]
+        );
+    }
+
+    #[test]
+    fn binary_shifted_basis_wall_lowers_cross_oracle_strikes_into_credal_factor() {
+        let obs_cfb = span("cfb-btc", 0, 10);
+        let obs_cl = span("chainlink-btc", 0, 12);
+        let s_cfb = span("cfb-btc", 11, 16);
+        let s_cl = span("chainlink-btc", 13, 18);
+
+        let claim_kalshi = ClaimKey {
+            registry: "kalshi/market".into(),
+            code: "KXBTC-95000".into(),
+        };
+        let claim_pmus = ClaimKey {
+            registry: "polymarket-us/market".into(),
+            code: "pmus-btc-95010".into(),
+        };
+        let min_diff = Q::from_u64(5).neg(); // x0 >= x1 - 5
+        let max_diff = Q::from_u64(5); // x0 <= x1 + 5
+        let predicate = ValueExpr::IfLe {
+            a: Box::new(ValueExpr::Add {
+                a: Box::new(ValueExpr::Input { name: "x1".into() }),
+                b: Box::new(ValueExpr::Const { value: min_diff }),
+            }),
+            b: Box::new(ValueExpr::Input { name: "x0".into() }),
+            when_le: Box::new(ValueExpr::IfLe {
+                a: Box::new(ValueExpr::Input { name: "x0".into() }),
+                b: Box::new(ValueExpr::Add {
+                    a: Box::new(ValueExpr::Input { name: "x1".into() }),
+                    b: Box::new(ValueExpr::Const { value: max_diff }),
+                }),
+                when_le: Box::new(ValueExpr::Const { value: Q::one() }),
+                otherwise: Box::new(ValueExpr::Const { value: Q::zero() }),
+            }),
+            otherwise: Box::new(ValueExpr::Const { value: Q::zero() }),
+        };
+
+        let prog = Program::new(above_strike());
+        let mut eg = CredalEGraph::default();
+        eg.apply_clause_delta(
+            clause("cfb-btc", 0, 20),
+            vec![
+                HyperEdge {
+                    id: "r-kalshi".into(),
+                    stratum: Stratum::NormativeConsequence,
+                    kind: HyperEdgeKind::NormativeReading {
+                        claim: claim_kalshi.clone(),
+                        construction: None,
+                        basis: Some(WallAuthority::Compiled {
+                            compiler: "test".into(),
+                            evidence: vec!["cfb".into()],
+                        }),
+                        coords: vec![obs_cfb.clone(), s_cfb.clone()],
+                        alternatives: std::sync::Arc::from([CredalAlternative {
+                            label: "ge".into(),
+                            weight: Q::one(),
+                            program: prog.clone(),
+                        }]),
+                    },
+                },
+                writes("w-kalshi", &s_cfb, "95000"),
+                HyperEdge {
+                    id: "basis-wall".into(),
+                    stratum: Stratum::NormativeConsequence,
+                    kind: HyperEdgeKind::SemanticWall {
+                        coords: vec![obs_cfb, obs_cl.clone()],
+                        predicate,
+                        authority: WallAuthority::Inferred {
+                            reader_version: "semarb".into(),
+                            kind: "empirical cross-oracle basis".into(),
+                            pairs: 64,
+                            disagreements: 0,
+                        },
+                    },
+                },
+            ],
+        )
+        .unwrap();
+        eg.apply_clause_delta(
+            clause("chainlink-btc", 0, 20),
+            vec![
+                HyperEdge {
+                    id: "r-pmus".into(),
+                    stratum: Stratum::NormativeConsequence,
+                    kind: HyperEdgeKind::NormativeReading {
+                        claim: claim_pmus.clone(),
+                        construction: None,
+                        basis: Some(WallAuthority::Compiled {
+                            compiler: "test".into(),
+                            evidence: vec!["chainlink".into()],
+                        }),
+                        coords: vec![obs_cl, s_cl.clone()],
+                        alternatives: std::sync::Arc::from([CredalAlternative {
+                            label: "ge".into(),
+                            weight: Q::one(),
+                            program: prog,
+                        }]),
+                    },
+                },
+                writes("w-pmus", &s_cl, "95010"),
+            ],
+        )
+        .unwrap();
+
+        let lowered = eg.lower_joint_relation(&[], &Bindings::new()).unwrap();
+        assert!(lowered.unlowered.is_empty(), "got {:?}", lowered.unlowered);
+        assert_eq!(
+            lowered.credal_factors.len(),
+            1,
+            "shifted cross-oracle basis wall must emit one cross-registry credal factor"
+        );
+        let factor = &lowered.credal_factors[0];
+        assert_eq!(factor.claims, vec![claim_kalshi, claim_pmus]);
+        let rows = rows_of(&factor.allowed);
+        let expected = cash(&[["0", "0"], ["1", "0"], ["1", "1"]]);
+        // x1 >= 95010 and x0 >= x1 - 5 => x0 >= 95005 > 95000, so (kalshi=0, pmus=1) is IMPOSSIBLE!
+        assert_eq!(rows.len(), expected.len(), "expected 3 feasible worlds excluding (0, 1)");
+        for row in &expected {
+            assert!(rows.contains(row), "missing feasible row");
+        }
+        let impossible = cash(&[["0", "1"]]);
+        assert!(
+            !rows.contains(&impossible[0]),
+            "basis band [-5, +5] proves (kalshi=NO, pmus=YES) impossible when strikes differ by 10"
         );
     }
 }

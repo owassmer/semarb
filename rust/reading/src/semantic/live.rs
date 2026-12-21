@@ -67,15 +67,21 @@ use crate::outcome::{Compiler, CurrentListing, Settlement};
 use crate::quantity::quantity;
 use crate::safetensors::hex;
 use crate::semantic::claim_table::{ClaimId, ClaimTable, StringInterner};
+use crate::semantic::cross_venue::{
+    CrossVenueIndex, CrossVenueLink, CrossVenueLinkKind, CrossVenueStats, OracleBasisTracker,
+    PublisherSeries,
+};
 use crate::semantic::determination::{port_name, ports, program_edges, Port, READING_TASK, TASK};
 use crate::semantic::egraph::{
     exact_credal_weights, Allowed, ClaimKey, ClauseId, CoordSpan, CredalAlternative, CredalEGraph,
-    HyperEdge, HyperEdgeKind, LoweredJointRelation, Stratum, WallAuthority,
+    HyperEdge, HyperEdgeKind, LoweredJointRelation, NormativeOutcome, Stratum, WallAuthority,
 };
 use crate::semantic::execution::{derive_supervision, CandidateInterpretation, ObservedHistory};
 use crate::semantic::family::{Families, FamilyDelta, Member, TemplateChange, ALIGNMENT_CELLS};
 use crate::semantic::graph::{ByteSpan, GraphChoice, TypedEdge};
-use crate::semantic::native::{DocumentEvidence, DocumentSpan, Index, Proposals};
+use crate::semantic::native::{
+    DocumentEvidence, DocumentProposals, DocumentSpan, Index, Proposals,
+};
 use crate::semantic::observed::{Observed, ObservedCensus};
 use crate::source_text::{PassageText, SourceText};
 
@@ -1551,6 +1557,139 @@ fn ge_wall_predicate() -> ValueExpr {
     }
 }
 
+/// Binary `SemanticWall` predicate enforcing the empirical cross-oracle basis band
+/// `x1 + min_diff <= x0 <= x1 + max_diff` (`1` iff both bounds hold, `0` otherwise).
+fn basis_band_wall_predicate(min_diff: &Q, max_diff: &Q) -> ValueExpr {
+    let low = ValueExpr::Add {
+        a: Box::new(ValueExpr::Input { name: "x1".into() }),
+        b: Box::new(ValueExpr::Const { value: min_diff.clone() }),
+    };
+    let high = ValueExpr::Add {
+        a: Box::new(ValueExpr::Input { name: "x1".into() }),
+        b: Box::new(ValueExpr::Const { value: max_diff.clone() }),
+    };
+    let upper_ok = ValueExpr::IfLe {
+        a: Box::new(ValueExpr::Input { name: "x0".into() }),
+        b: Box::new(high),
+        when_le: Box::new(ValueExpr::Const { value: Q::one() }),
+        otherwise: Box::new(ValueExpr::Const { value: Q::zero() }),
+    };
+    ValueExpr::IfLe {
+        a: Box::new(low),
+        b: Box::new(ValueExpr::Input { name: "x0".into() }),
+        when_le: Box::new(upper_ok),
+        otherwise: Box::new(ValueExpr::Const { value: Q::zero() }),
+    }
+}
+
+const CROSS_VENUE_KIND: &str = "zero-decode cross-venue semantic settlement equivalence";
+const PUBLISHER_REGISTRY: &[u8] = b"publisher";
+
+fn oracle_basis_kind(left: &PublisherSeries, right: &PublisherSeries) -> String {
+    let (a, b) = if left <= right { (left, right) } else { (right, left) };
+    format!(
+        "empirical cross-oracle basis {}:{} vs {}:{}",
+        String::from_utf8_lossy(&a.0),
+        a.1,
+        String::from_utf8_lossy(&b.0),
+        b.1,
+    )
+}
+
+/// Extract `(series, utc_second_ms, value)` from any publisher `Event::StreamTick` with a valid
+/// timestamp, bucketing sub-second ticks onto their UTC whole second so distinct live oracle feeds
+/// (1 Hz benchmarks, sub-second exchange/DEX ticks) align cleanly without silent drops.
+fn extract_stream_tick_second(event: &Event) -> Option<(PublisherSeries, i64, Q)> {
+    // classified(wire_fact): nanoseconds per second (SI UTC scale)
+    const NS_PER_SEC: i128 = 1_000_000_000;
+    // classified(wire_fact): milliseconds per second (SI UTC scale)
+    const MS_PER_SEC: i64 = 1_000;
+    let Event::StreamTick {
+        party,
+        quantity,
+        value,
+        valid_at: Some(at),
+        ..
+    } = event
+    else {
+        return None;
+    };
+    if party.id().registry() != PUBLISHER_REGISTRY
+        || party.id().code() != quantity.id().registry()
+    {
+        return None;
+    }
+    let ns = super::observed::int_i128(at.ticks_ns())?;
+    let Ok(sec) = i64::try_from(ns.div_euclid(NS_PER_SEC)) else {
+        return None;
+    };
+    let second_ms = sec.checked_mul(MS_PER_SEC)?;
+    let Ok(id) = std::str::from_utf8(quantity.id().code()) else {
+        return None;
+    };
+    Some(((party.id().code().to_vec(), id.to_owned()), second_ms, value.clone()))
+}
+
+/// Extract `(publisher_series, settlement_instant_ns)` for any single-step point fixing
+/// (`trailing_mean(end=T)`, `first_open_session_mid(observationsTimestamp=T)`, `point(at=T)`, etc.)
+/// purely by `ParamValue::Instant` value type — zero hardcoded parameter names (`ACCEPTANCE.md` Meta-Law #2).
+fn extract_fixing_point(fixing: &view::terms::Fixing) -> Option<(PublisherSeries, i128)> {
+    let raw_ops = match view::terms::FixingRounding::split_fixing(fixing) {
+        Ok((ops, _)) => ops,
+        Err(_) => fixing.operators.clone(),
+    };
+    if raw_ops.len() != 1 {
+        return None;
+    }
+    let op = raw_ops.first()?;
+    let mut end_ns: Option<i128> = None;
+    for val in op.params.values() {
+        if let ParamValue::Instant { value } = val {
+            if let Some(ns) = super::observed::int_i128(value.ticks_ns()) {
+                end_ns = Some(match end_ns {
+                    Some(prev) if prev >= ns => prev,
+                    Some(_) | None => ns,
+                });
+            }
+        }
+    }
+    Some((
+        (fixing.series.publisher.1.clone(), fixing.series.id.clone()),
+        end_ns?,
+    ))
+}
+
+fn cross_venue_allowed_rows(kind: CrossVenueLinkKind) -> Allowed {
+    let yes = NormativeOutcome::Cash(Q::one());
+    let no = NormativeOutcome::Cash(Q::zero());
+    let void = NormativeOutcome::Void;
+    let rows = match kind {
+        CrossVenueLinkKind::SameYes => vec![
+            vec![yes.clone(), yes],
+            vec![no.clone(), no],
+            vec![void.clone(), void],
+        ],
+        CrossVenueLinkKind::Opposite => vec![
+            vec![yes.clone(), no.clone()],
+            vec![no, yes],
+            vec![void.clone(), void],
+        ],
+        CrossVenueLinkKind::LeftImpliesRight => vec![
+            vec![yes.clone(), yes.clone()],
+            vec![no.clone(), yes],
+            vec![no.clone(), no],
+            vec![void.clone(), void],
+        ],
+        CrossVenueLinkKind::RightImpliesLeft => vec![
+            vec![yes.clone(), yes.clone()],
+            vec![yes, no.clone()],
+            vec![no.clone(), no],
+            vec![void.clone(), void],
+        ],
+    };
+    Allowed::Rows(rows)
+}
+
 impl Listed {
     /// The text families its declared texts are members of.
     fn families(&self) -> Vec<TextFamily> {
@@ -2157,6 +2296,9 @@ type FixingAnchor = (Arc<str>, Arc<WallAuthority>);
 type FixingCache = HashMap<ClaimId, Option<FixingAnchor>>;
 
 /// System One's fold: the hypergraph of every listing's reading, kept current per receipt.
+/// Queued off-`"one-view"` multi-program weighing job `(cache_key, text_bodies, alternatives)`.
+pub type PendingLiveWeigh = (String, BTreeMap<String, String>, Vec<Vec<TypedEdge>>);
+
 pub struct SystemOne {
     /// Exclusive receipt cut from which this fold booted via [`Self::boot_from_view`] (`0` for cut-0 folds).
     origin_cut: u64,
@@ -2310,6 +2452,45 @@ pub struct SystemOne {
     /// The published series the tape carries, and the fixing each listing's recorded values
     /// reproduce.
     pub(super) observed: Observed,
+    /// Open-universe cross-venue candidate discovery index and empirical settlement-pair calibrator.
+    cross_venue: CrossVenueIndex,
+    /// Pure data-driven live cross-oracle empirical basis tracker.
+    oracle_basis: OracleBasisTracker,
+    /// Active claims referencing each governing document digest (for instant async live-read rebinding).
+    doc_dependents: BTreeMap<[u8; 32], BTreeSet<ClaimId>>,
+    /// Active claims referencing each inline governing text digest.
+    inline_dependents: BTreeMap<[u8; 32], BTreeSet<ClaimId>>,
+    /// Active claims awaiting each asynchronous multi-program weighing key.
+    weigh_dependents: BTreeMap<String, BTreeSet<ClaimId>>,
+    /// Document digests already queued for live zero-decode reading (prevents redundant blob reads).
+    queued_live_docs: BTreeSet<[u8; 32]>,
+    /// Inline text digests already queued for live zero-decode classification.
+    queued_live_inlines: BTreeSet<[u8; 32]>,
+    /// Program-weighing keys already queued for async GLiNER2.5 scoring.
+    queued_live_weighs: BTreeSet<String>,
+    /// Unseen governing documents awaiting async zero-decode GLiNER2.5 extraction off `"one-view"`.
+    pending_live_docs: Vec<([u8; 32], Arc<[u8]>)>,
+    /// Unseen inline texts awaiting async zero-decode canonical partition classification.
+    pending_live_inlines: Vec<([u8; 32], String)>,
+    /// Competing multi-program readings awaiting async off-`"one-view"` GLiNER2.5 weighing.
+    pending_live_weighs: Vec<PendingLiveWeigh>,
+    /// Last `(text_sha256, settled_flag)` enqueued per claim to prevent duplicate DeBERTa passes
+    /// when unrelated listing parameters update.
+    indexed_cross_venue_text: BTreeMap<ClaimId, ([u8; 32], bool)>,
+    /// Active and settled listings `(claim, text, settled)` queued for dense-embedding cross-venue
+    /// discovery on `"one-view-s1-reader"`.
+    pending_cross_venue_listings: Vec<(ClaimKey, String, bool)>,
+    /// Ended listings removed from the dense-embedding bank on `"one-view-s1-reader"`.
+    pending_cross_venue_removals: Vec<ClaimKey>,
+    /// Reader version string when async off-`"one-view"` weighing is active.
+    live_weigh_version: Option<String>,
+    /// Active point-fixed claims indexed by `(publisher_series, settlement_instant_ns)` for O(1)
+    /// cross-oracle basis `SemanticWall` emission.
+    fixed_by_series_instant: BTreeMap<(PublisherSeries, i128), BTreeSet<ClaimId>>,
+    /// Reverse lookup `claim -> (publisher_series, settlement_instant_ns)` for clean eviction/updates.
+    claim_series_instant: BTreeMap<ClaimId, (PublisherSeries, i128)>,
+    /// Empirical authority kind names whose `(pairs, disagreements)` changed since last publication.
+    changed_authority_kinds: BTreeSet<String>,
 }
 
 /// Declared field, text parameter and numeral position within that text.
@@ -2592,6 +2773,24 @@ impl SystemOne {
             deferred: None,
             dirty_spaces: None,
             observed: Observed::default(),
+            cross_venue: CrossVenueIndex::default(),
+            oracle_basis: OracleBasisTracker::default(),
+            doc_dependents: BTreeMap::new(),
+            inline_dependents: BTreeMap::new(),
+            weigh_dependents: BTreeMap::new(),
+            queued_live_docs: BTreeSet::new(),
+            queued_live_inlines: BTreeSet::new(),
+            queued_live_weighs: BTreeSet::new(),
+            pending_live_docs: Vec::new(),
+            pending_live_inlines: Vec::new(),
+            pending_live_weighs: Vec::new(),
+            indexed_cross_venue_text: BTreeMap::new(),
+            pending_cross_venue_listings: Vec::new(),
+            pending_cross_venue_removals: Vec::new(),
+            live_weigh_version: None,
+            fixed_by_series_instant: BTreeMap::new(),
+            claim_series_instant: BTreeMap::new(),
+            changed_authority_kinds: BTreeSet::new(),
         })
     }
 
@@ -2600,6 +2799,193 @@ impl SystemOne {
         self.reader = Some(reader);
         self.weighed.clear();
         self
+    }
+
+    /// Enable asynchronous off-`"one-view"` zero-decode reading for unseen governing documents,
+    /// inline texts, multi-program weighing, and dense-embedding cross-venue discovery
+    /// (`ACCEPTANCE.md` B3/D2–D4).
+    pub fn enable_live_reading(&mut self, reader_version: String) {
+        self.documents.enable_live_reading();
+        self.live_weigh_version = Some(reader_version);
+    }
+
+    /// Drain unseen governing documents queued for asynchronous zero-decode GLiNER2.5 extraction.
+    pub fn take_pending_live_docs(&mut self) -> Vec<([u8; 32], Arc<[u8]>)> {
+        std::mem::take(&mut self.pending_live_docs)
+    }
+
+    /// Drain unseen inline governing texts queued for asynchronous canonical partition scoring.
+    pub fn take_pending_live_inlines(&mut self) -> Vec<([u8; 32], String)> {
+        std::mem::take(&mut self.pending_live_inlines)
+    }
+
+    /// Drain competing multi-program weighing jobs queued for async off-`"one-view"` scoring.
+    pub fn take_pending_live_weighs(&mut self) -> Vec<PendingLiveWeigh> {
+        std::mem::take(&mut self.pending_live_weighs)
+    }
+
+    /// Drain active and settled listings queued for dense-embedding cross-venue discovery.
+    pub fn take_pending_cross_venue_listings(&mut self) -> Vec<(ClaimKey, String, bool)> {
+        std::mem::take(&mut self.pending_cross_venue_listings)
+    }
+
+    /// Drain ended listings to evict from the background dense-embedding bank.
+    pub fn take_pending_cross_venue_removals(&mut self) -> Vec<ClaimKey> {
+        std::mem::take(&mut self.pending_cross_venue_removals)
+    }
+
+    /// Install asynchronously computed GLiNER2.5 program weights and restate dependent claims.
+    pub fn install_live_weigh(&mut self, key: String, probs: &[f32]) -> Result<bool, String> {
+        let weights = exact_credal_weights(probs)?;
+        if self.weighed.get(&key) == Some(&weights) {
+            return Ok(false);
+        }
+        self.weighed.insert(key.clone(), weights);
+        let mut touched = BTreeSet::new();
+        for &cid in self.weigh_dependents.get(&key).into_iter().flatten() {
+            if !(self.evict_ended && self.ended.contains(&cid)) {
+                if let Some(listed) = self.listings.get(&cid) {
+                    touched.insert(listed.read.clause()?);
+                }
+            }
+        }
+        if !touched.is_empty() {
+            self.restate(&touched)?;
+        }
+        Ok(true)
+    }
+
+    /// Install a live-read governing document's verified [`DocumentProposals`] and immediately
+    /// re-bind every active dependent listing in `O(|dependents|)`.
+    pub fn install_live_document(
+        &mut self,
+        view: &View,
+        proposals: Arc<DocumentProposals>,
+    ) -> Result<bool, String> {
+        let key = proposals.digest;
+        if !self.documents.install_live_document(proposals) {
+            return Ok(false);
+        }
+        let dependents: Vec<ClaimId> = self
+            .doc_dependents
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|cid| !(self.evict_ended && self.ended.contains(cid)))
+            .collect();
+        if dependents.is_empty() {
+            return Ok(true);
+        }
+        self.batch(|one| {
+            let mut resolver = view.listing_resolver();
+            for cid in dependents {
+                if let Some(agreement) = one.agreement_of(view, cid) {
+                    one.declared(&mut resolver, &agreement, true)?;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
+    /// Install a live-read inline text's canonical partition [`DocumentProposals`] and re-bind
+    /// its active dependent listings in `O(|dependents|)`.
+    pub fn install_live_inline(
+        &mut self,
+        view: &View,
+        proposals: Arc<DocumentProposals>,
+    ) -> Result<bool, String> {
+        let key = proposals.digest;
+        if !self.documents.install_live_inline(proposals) {
+            return Ok(false);
+        }
+        let dependents: Vec<ClaimId> = self
+            .inline_dependents
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|cid| !(self.evict_ended && self.ended.contains(cid)))
+            .collect();
+        if dependents.is_empty() {
+            return Ok(true);
+        }
+        self.batch(|one| {
+            let mut resolver = view.listing_resolver();
+            for cid in dependents {
+                if let Some(agreement) = one.agreement_of(view, cid) {
+                    one.declared(&mut resolver, &agreement, true)?;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
+    /// Install a verified cross-venue semantic settlement link strictly inside calibrated credal
+    /// `K`, updating empirical `(resolved_pairs, disagreements)` immediately if both endpoints have
+    /// already settled and restating active endpoints (plus all active linked claims when the first
+    /// settled pair activates `CROSS_VENUE_KIND`).
+    pub fn install_cross_venue_link(
+        &mut self,
+        left: ClaimKey,
+        right: ClaimKey,
+        kind: CrossVenueLinkKind,
+        reader_version: String,
+    ) -> Result<bool, String> {
+        let before_pairs = self.cross_venue.resolved_pairs;
+        let before_dis = self.cross_venue.disagreements;
+        if !self
+            .cross_venue
+            .install_link(left.clone(), right.clone(), kind, reader_version)
+        {
+            return Ok(false);
+        }
+        let after_pairs = self.cross_venue.resolved_pairs;
+        let after_dis = self.cross_venue.disagreements;
+        let mut touched = BTreeSet::new();
+        if (after_pairs, after_dis) != (before_pairs, before_dis) {
+            self.authority_counts
+                .insert(CROSS_VENUE_KIND.to_owned(), (after_pairs, after_dis));
+            self.changed_authority_kinds
+                .insert(CROSS_VENUE_KIND.to_owned());
+            if before_pairs == 0 && after_pairs > 0 {
+                for linked in self.cross_venue.linked_claims() {
+                    if let Some(cid) = self.claims.get(&linked) {
+                        if !(self.evict_ended && self.ended.contains(&cid)) {
+                            if let Some(listed) = self.listings.get(&cid) {
+                                touched.insert(listed.read.clause()?);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for key in [&left, &right] {
+            if let Some(cid) = self.claims.get(key) {
+                if !(self.evict_ended && self.ended.contains(&cid)) {
+                    if let Some(listed) = self.listings.get(&cid) {
+                        touched.insert(listed.read.clause()?);
+                    }
+                }
+            }
+        }
+        if !touched.is_empty() {
+            self.restate(&touched)?;
+        }
+        Ok(true)
+    }
+
+    /// Live cross-venue index and cross-oracle basis telemetry snapshot.
+    pub fn cross_venue_stats(&self) -> CrossVenueStats {
+        CrossVenueStats {
+            indexed_listings: self.cross_venue.indexed_count(),
+            links: self.cross_venue.link_count(),
+            resolved_pairs: self.cross_venue.resolved_pairs,
+            disagreements: self.cross_venue.disagreements,
+            oracle_bands: self.oracle_basis.active_band_count(),
+        }
     }
 
     /// A fold of a recording whose recorder kept no copy of the documents its settlement terms
@@ -2890,6 +3276,11 @@ impl SystemOne {
         for kind in std::mem::take(&mut self.changed_parents) {
             if let Some(value) = self.counts.get(&kind) {
                 counts.insert(parent_kind(&kind.0, &kind.1, &kind.2), *value);
+            }
+        }
+        for kind in std::mem::take(&mut self.changed_authority_kinds) {
+            if let Some(value) = self.authority_counts.get(&kind) {
+                counts.insert(kind, *value);
             }
         }
         Ok(super::publication::Patch { scope, replacement, counts })
@@ -3270,6 +3661,36 @@ impl SystemOne {
             if self.observed.tick(event) {
                 self.tick_frontier = view.cut_u64();
             }
+            if let Some((series, second_ms, value)) = extract_stream_tick_second(event) {
+                let updated = self.oracle_basis.observe_tick(series, second_ms, value);
+                for (left_s, right_s) in updated {
+                    if let Some((samples, _, _)) = self.oracle_basis.basis_band(&left_s, &right_s) {
+                        let kind = oracle_basis_kind(&left_s, &right_s);
+                        self.authority_counts.insert(kind.clone(), (samples, 0));
+                        self.changed_authority_kinds.insert(kind);
+                    }
+                    let mut affected_clauses = BTreeSet::new();
+                    for ((s, _), claims) in &self.fixed_by_series_instant {
+                        if s == &left_s || s == &right_s {
+                            for &cid in claims {
+                                if self.evict_ended && self.ended.contains(&cid) {
+                                    continue;
+                                }
+                                if let Some(l) = self.listings.get(&cid) {
+                                    affected_clauses.insert(l.read.clause()?);
+                                }
+                            }
+                        }
+                    }
+                    if !affected_clauses.is_empty() {
+                        if let Some(pending) = &mut self.deferred {
+                            pending.touched.extend(affected_clauses);
+                        } else {
+                            self.restate(&affected_clauses)?;
+                        }
+                    }
+                }
+            }
             return Ok(());
         }
         if let Event::ListingDeclared { listing: target, .. }
@@ -3369,15 +3790,25 @@ impl SystemOne {
                 continue;
             };
             let key = bytes;
+            self.doc_dependents.entry(key).or_default().insert(read.claim);
             if self.unreadable_governing.contains_key(&key) {
                 continue;
             }
+            let mut loaded_raw: Option<Arc<[u8]>> = None;
             if !self.pages.contains_key(&key) {
                 let Some(retained) = view.retained_governing_document(&version) else {
                     continue;
                 };
                 let load = crate::corpus::blob_read(&self.bodies);
                 let document = Document::from_retained(retained, load);
+                if let Ok(doc) = &document {
+                    if self.documents.live_enabled
+                        && !self.documents.has_shard(&key)
+                        && !self.queued_live_docs.contains(&key)
+                    {
+                        loaded_raw = Some(Arc::from(doc.bytes()));
+                    }
+                }
                 let read = match &document {
                     Ok(document) => SourceText::read(document).map_err(|why| format!("{why}")),
                     Err(why) => Err(why.clone()),
@@ -3397,6 +3828,24 @@ impl SystemOne {
                     }
                 };
                 self.pages.insert(key, pages);
+            }
+            if self.documents.live_enabled
+                && !self.documents.has_shard(&key)
+                && self.queued_live_docs.insert(key)
+            {
+                let raw = match loaded_raw {
+                    Some(bytes) => Some(bytes),
+                    None => view.retained_governing_document(&version).and_then(|retained| {
+                        let load = crate::corpus::blob_read(&self.bodies);
+                        match Document::from_retained(retained, load) {
+                            Ok(doc) => Some(Arc::from(doc.bytes())),
+                            Err(_) => None,
+                        }
+                    }),
+                };
+                if let Some(raw_bytes) = raw {
+                    self.pending_live_docs.push((key, raw_bytes));
+                }
             }
             if let Some(rows) = self.documents.bound.get(&key) {
                 if !rows.spans.is_empty() && !proposals.iter().any(|p| Arc::ptr_eq(p, rows)) {
@@ -3566,6 +4015,27 @@ impl SystemOne {
                 Ok((w, version, Some(true)))
             }
             None => {
+                if let Some(version) = self.live_weigh_version.clone() {
+                    let listed = &self.listings[&claim];
+                    let bodies = listed.bodies();
+                    let alternatives = programs
+                        .iter()
+                        .map(|g| listed.edges(g))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let layers: Vec<&String> = bodies.keys().collect();
+                    let key =
+                        digest(format!("{version}\u{0}{layers:?}\u{0}{alternatives:?}").as_bytes());
+                    self.weigh_dependents
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(claim);
+                    if let Some(w) = self.weighed.get(&key) {
+                        return Ok((w.clone(), version, Some(true)));
+                    }
+                    if self.queued_live_weighs.insert(key.clone()) {
+                        self.pending_live_weighs.push((key, bodies, alternatives));
+                    }
+                }
                 let count = u64::try_from(n).map_err(|_| "an alternative count")?;
                 let each = Q::from_u64_ratio(
                     Sign::Pos,
@@ -3693,6 +4163,20 @@ impl SystemOne {
         self.fixing_dirty.remove(&claim);
         self.changed_terms.remove(&claim);
         self.observed.purge_ended(claim);
+        let purged_key = self.claims.key(claim).clone();
+        self.cross_venue.remove_listing(&purged_key);
+        self.indexed_cross_venue_text.remove(&claim);
+        if self.documents.live_enabled {
+            self.pending_cross_venue_removals.push(purged_key);
+        }
+        if let Some(si) = self.claim_series_instant.remove(&claim) {
+            if let Some(set) = self.fixed_by_series_instant.get_mut(&si) {
+                set.remove(&claim);
+                if set.is_empty() {
+                    self.fixed_by_series_instant.remove(&si);
+                }
+            }
+        }
 
         let Some(previous) = self.listings.remove(&claim) else {
             self.detach_anchor(claim);
@@ -4232,6 +4716,15 @@ impl SystemOne {
             if !documents.iter().any(|p| Arc::ptr_eq(p, &inline)) {
                 documents.push(inline);
             }
+        } else if !read.text.trim().is_empty() {
+            let inline_key: [u8; 32] = Sha256::digest(read.text.as_bytes()).into();
+            self.inline_dependents.entry(inline_key).or_default().insert(claim);
+            if self.documents.live_enabled
+                && !self.documents.has_inline(&inline_key)
+                && self.queued_live_inlines.insert(inline_key)
+            {
+                self.pending_live_inlines.push((inline_key, read.text.clone()));
+            }
         }
         if self.evict_ended && self.ended.contains(&claim) && self.reader.is_none() && !self.keeping {
             governing.clear();
@@ -4616,6 +5109,22 @@ impl SystemOne {
             let texts = if binding.combination.is_some() { Vec::new() } else { families_of(form, &read) };
             let fields = read.fields.clone();
             let scalar_fields = read.scalar_fields.clone();
+            if binding.combination.is_none() && !read.text.trim().is_empty() {
+                let claim_key = self.claims.key(claim).clone();
+                let settled = view.payout_fix(agreement).is_some() || self.ended.contains(&claim);
+                if !settled {
+                    self.cross_venue.track_listing(claim_key.clone());
+                }
+                if self.documents.live_enabled {
+                    let text_hash: [u8; 32] = Sha256::digest(read.text.as_bytes()).into();
+                    let stamp = (text_hash, settled);
+                    if self.indexed_cross_venue_text.get(&claim) != Some(&stamp) {
+                        self.indexed_cross_venue_text.insert(claim, stamp);
+                        self.pending_cross_venue_listings
+                            .push((claim_key, read.text.clone(), settled));
+                    }
+                }
+            }
             self.listings.insert(
                 claim,
                 Listed {
@@ -4964,6 +5473,32 @@ impl SystemOne {
         }
         self.sync_all_spaces(dirty, &mut touched)?;
         self.pair_evidence(&read, &stated, true, &mut touched)?;
+        let paid_positive = new_trial.awards.values().any(Q::is_positive);
+        if self.documents.live_enabled && !read.text.trim().is_empty() {
+            let text_hash: [u8; 32] = Sha256::digest(read.text.as_bytes()).into();
+            let stamp = (text_hash, true);
+            if self.indexed_cross_venue_text.get(&claim) != Some(&stamp) {
+                self.indexed_cross_venue_text.insert(claim, stamp);
+                self.pending_cross_venue_listings
+                    .push((claim_key.clone(), read.text.clone(), true));
+            }
+        }
+        if self.cross_venue.observe_settlement(&claim_key, paid_positive) {
+            let counts = (self.cross_venue.resolved_pairs, self.cross_venue.disagreements);
+            self.authority_counts.insert(CROSS_VENUE_KIND.to_owned(), counts);
+            self.changed_authority_kinds.insert(CROSS_VENUE_KIND.to_owned());
+            if counts.0 == 1 {
+                for linked in self.cross_venue.linked_claims() {
+                    if let Some(cid) = self.claims.get(&linked) {
+                        if !(self.evict_ended && self.ended.contains(&cid)) {
+                            if let Some(l) = self.listings.get(&cid) {
+                                touched.insert(l.read.clause()?);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         touched.insert(read.clause()?);
         self.restate(&touched)?;
         if self.evict_ended && self.ended.contains(&claim) {
@@ -5817,7 +6352,10 @@ impl SystemOne {
                 Some(_) | None => {
                     let reader_version = match &self.reader {
                         Some(r) => r.version(),
-                        None => self.version.clone(),
+                        None => match &self.live_weigh_version {
+                            Some(v) => v.clone(),
+                            None => self.version.clone(),
+                        },
                     };
                     let basis = match self.tick_zero.get(&listed.read.pool) {
                         Some(&(pairs, disagreements)) if pairs > 0 => {
@@ -5832,7 +6370,7 @@ impl SystemOne {
                     };
                     let candidates = listed.applicable(&self.pool_programs, &mut self.applicable)?;
                     let programs = Arc::clone(&candidates.programs);
-                    if self.reader.is_none() {
+                    if self.reader.is_none() && self.live_weigh_version.is_none() {
                         uniform = Some(candidates);
                     }
                     (
@@ -6203,6 +6741,127 @@ impl SystemOne {
                         });
                     }
                 }
+            }
+            // Cross-oracle empirical basis wall in calibrated credal K (`ACCEPTANCE.md` D4/C2):
+            // couples distinct publishers (e.g. CF Benchmarks vs. Chainlink) settling on the same
+            // UTC instant using the live empirical basis band `[min_diff, max_diff]`.
+            if let Some(read_fixing) = self.observation_term_id(claim) {
+                if let Some((series, end_ns)) = extract_fixing_point(&read_fixing.fixing) {
+                    let si_key = (series.clone(), end_ns);
+                    let prev_si = self.claim_series_instant.insert(claim, si_key.clone());
+                    if let Some(old) = prev_si {
+                        if old != si_key {
+                            if let Some(set) = self.fixed_by_series_instant.get_mut(&old) {
+                                set.remove(&claim);
+                                if set.is_empty() {
+                                    self.fixed_by_series_instant.remove(&old);
+                                }
+                            }
+                        }
+                    }
+                    self.fixed_by_series_instant
+                        .entry(si_key)
+                        .or_default()
+                        .insert(claim);
+                    for (peer_series, samples, min_diff, max_diff) in
+                        self.oracle_basis.coupled_peers(&series)
+                    {
+                        let peer_ids: Vec<ClaimId> = self
+                            .fixed_by_series_instant
+                            .get(&(peer_series.clone(), end_ns))
+                            .into_iter()
+                            .flatten()
+                            .copied()
+                            .collect();
+                        for peer_id in peer_ids {
+                            if peer_id == claim
+                                || (self.evict_ended && self.ended.contains(&peer_id))
+                            {
+                                continue;
+                            }
+                            let peer_key = self.claims.key(peer_id).clone();
+                            let Some(peer_listed) = self.listings.get(&peer_id) else {
+                                continue;
+                            };
+                            if *claim_key >= peer_key {
+                                // Order-invariant emission (`ACCEPTANCE.md` D1): the lexicographically
+                                // smaller claim anchors the basis wall; restate it when its peer
+                                // arrives later.
+                                peer_restates.insert(peer_listed.read.clause()?);
+                                continue;
+                            }
+                            let Some(peer_obs) =
+                                peer_listed.read.coords(&peer_listed.written)?.into_iter().next()
+                            else {
+                                continue;
+                            };
+                            if peer_obs == observation {
+                                continue;
+                            }
+                            let kind = oracle_basis_kind(&series, &peer_series);
+                            self.authority_counts.entry(kind.clone()).or_insert((samples, 0));
+                            edges.push(HyperEdge {
+                                id: format!(
+                                    "oracle basis {} {} vs {} {}",
+                                    claim_key.registry,
+                                    claim_key.code,
+                                    peer_key.registry,
+                                    peer_key.code
+                                ),
+                                stratum: Stratum::NormativeConsequence,
+                                kind: HyperEdgeKind::SemanticWall {
+                                    coords: vec![observation.clone(), peer_obs],
+                                    predicate: basis_band_wall_predicate(&min_diff, &max_diff),
+                                    authority: WallAuthority::Inferred {
+                                        reader_version: self.version.clone(),
+                                        kind,
+                                        pairs: samples,
+                                        disagreements: 0,
+                                    },
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        // Cross-venue zero-decode semantic settlement coupling in calibrated credal K (`ACCEPTANCE.md` D3/D4).
+        // Gate edge emission strictly on `resolved_pairs > 0` (`WallAuthority::validate` refuses
+        // unmeasured inferred walls with `pairs == 0`); verified links remain registered in
+        // `CrossVenueIndex` so the first settled cross-venue pair activates them immediately.
+        if self.cross_venue.resolved_pairs > 0 {
+            let cv_links: Vec<CrossVenueLink> = self
+                .cross_venue
+                .anchored_links(&claim_key)
+                .into_iter()
+                .cloned()
+                .collect();
+            for link in cv_links {
+                let Some(peer_id) = self.claims.get(&link.right) else {
+                    continue;
+                };
+                if !self.listings.contains_key(&peer_id)
+                    || (self.evict_ended && self.ended.contains(&peer_id))
+                {
+                    continue;
+                }
+                edges.push(HyperEdge {
+                    id: format!(
+                        "cross-venue {} {} <-> {} {}",
+                        link.left.registry, link.left.code, link.right.registry, link.right.code
+                    ),
+                    stratum: Stratum::NormativeConsequence,
+                    kind: HyperEdgeKind::ResolutionFactor {
+                        claims: vec![link.left, link.right],
+                        allowed: cross_venue_allowed_rows(link.kind),
+                        authority: WallAuthority::Inferred {
+                            reader_version: link.reader_version,
+                            kind: CROSS_VENUE_KIND.to_owned(),
+                            pairs: self.cross_venue.resolved_pairs,
+                            disagreements: self.cross_venue.disagreements,
+                        },
+                    },
+                });
             }
         }
         // Choose the anchor from the whole receipt, before counting any

@@ -10,8 +10,13 @@ use std::sync::Arc;
 
 use view::{Event, View};
 
+use super::cross_venue::CrossVenueStats;
 use super::egraph::{ClaimKey, ClauseId, LoweredJointRelation};
 use super::live::{DecisionCensus, SystemOne};
+#[cfg(feature = "encoder")]
+use super::native::live_reader::{
+    AsyncLiveReader, CrossVenueRelation, LiveReadResult, LiveReaderStats,
+};
 use super::publication::{Delta, Publication};
 use super::semgen::semgen_for_claims;
 
@@ -86,6 +91,8 @@ pub struct DirectSystemOne {
     semgens: BTreeMap<u64, u64>,
     pending_upserts: BTreeMap<u64, u64>,
     pending_removals: BTreeSet<u64>,
+    #[cfg(feature = "encoder")]
+    live_reader: Option<AsyncLiveReader>,
 }
 
 impl DirectSystemOne {
@@ -111,26 +118,24 @@ impl DirectSystemOne {
             semgens,
             pending_upserts,
             pending_removals: BTreeSet::new(),
+            #[cfg(feature = "encoder")]
+            live_reader: None,
         })
     }
 
-    /// Advance System One by one fold transition already applied to `view` at exclusive `cut`.
-    /// Returns the set of clauses whose lowered representation changed.
-    pub fn apply_step(
-        &mut self,
-        view: &View,
-        cut: u64,
-        events: &[Event],
-    ) -> Result<BTreeSet<ClauseId>, String> {
-        let relevant =
-            events.iter().any(event_touches_system_one) || self.one.term_clock_crosses(view);
-        if !relevant {
-            self.cut = cut;
-            return Ok(BTreeSet::new());
-        }
-        self.one.apply_transition(view, events.iter())?;
-        let changed = self.publication.update(&mut self.one)?;
-        self.cut = cut;
+    /// Attach an asynchronous zero-decode GLiNER2.5 live reader running off `"one-view"` so unseen
+    /// governing PDFs, inline texts, and cross-venue candidate pairs are read and installed live
+    /// without head-of-line blocking (`ACCEPTANCE.md` B3/D2–D4).
+    #[cfg(feature = "encoder")]
+    pub fn with_live_reader(mut self, reader: AsyncLiveReader) -> Self {
+        self.one
+            .enable_live_reading(reader.reader_version().to_owned());
+        self.live_reader = Some(reader);
+        self
+    }
+
+    #[cfg(feature = "encoder")]
+    fn sync_semgen_delta(&mut self) {
         let rev = self.publication.delta().revision;
         if rev != self.last_semgen_rev {
             self.last_semgen_rev = rev;
@@ -146,6 +151,159 @@ impl DirectSystemOne {
                 self.semgens.insert(key_hash, digest);
                 self.pending_removals.remove(&key_hash);
                 self.pending_upserts.insert(key_hash, digest);
+            }
+        }
+    }
+
+    #[cfg(feature = "encoder")]
+    fn install_live_results(
+        &mut self,
+        view: &View,
+        results: Vec<LiveReadResult>,
+    ) -> Result<bool, String> {
+        let mut installed = false;
+        for result in results {
+            match result {
+                LiveReadResult::Document(proposals) => {
+                    installed |= self.one.install_live_document(view, proposals)?;
+                }
+                LiveReadResult::Inline(proposals) => {
+                    installed |= self.one.install_live_inline(view, proposals)?;
+                }
+                LiveReadResult::Weighed { key, probs } => {
+                    installed |= self.one.install_live_weigh(key, &probs)?;
+                }
+                LiveReadResult::CrossVenue {
+                    left,
+                    right,
+                    score,
+                    reader_version,
+                } => {
+                    let kind = match score.relation {
+                        CrossVenueRelation::SameYes => Some(super::cross_venue::CrossVenueLinkKind::SameYes),
+                        CrossVenueRelation::Opposite => Some(super::cross_venue::CrossVenueLinkKind::Opposite),
+                        CrossVenueRelation::LeftImpliesRight => {
+                            Some(super::cross_venue::CrossVenueLinkKind::LeftImpliesRight)
+                        }
+                        CrossVenueRelation::RightImpliesLeft => {
+                            Some(super::cross_venue::CrossVenueLinkKind::RightImpliesLeft)
+                        }
+                        CrossVenueRelation::Distinct => None,
+                    };
+                    if let Some(link_kind) = kind {
+                        installed |=
+                            self.one
+                                .install_cross_venue_link(left, right, link_kind, reader_version)?;
+                    }
+                }
+            }
+        }
+        Ok(installed)
+    }
+
+    #[cfg(feature = "encoder")]
+    fn dispatch_live_jobs(&mut self) {
+        let Some(reader) = self.live_reader.as_mut() else {
+            return;
+        };
+        for (digest, raw_bytes) in self.one.take_pending_live_docs() {
+            let _ = reader.enqueue_document(digest, raw_bytes);
+        }
+        for (digest, text) in self.one.take_pending_live_inlines() {
+            let _ = reader.enqueue_inline(digest, text);
+        }
+        for (key, bodies, alternatives) in self.one.take_pending_live_weighs() {
+            let _ = reader.enqueue_weigh(key, bodies, alternatives);
+        }
+        for (claim, text, settled) in self.one.take_pending_cross_venue_listings() {
+            let _ = reader.enqueue_listing(claim, text, settled);
+        }
+        for claim in self.one.take_pending_cross_venue_removals() {
+            let _ = reader.enqueue_remove_listing(claim);
+        }
+    }
+
+    /// Block until all queued background live-reader jobs finish and install their results into
+    /// `SystemOne` and `Publication` (used by deterministic `semarb replay` and locking tests).
+    #[cfg(feature = "encoder")]
+    pub fn flush_live_reader(&mut self, view: &View) -> Result<BTreeSet<ClauseId>, String> {
+        self.dispatch_live_jobs();
+        let Some(reader) = self.live_reader.as_mut() else {
+            return Ok(BTreeSet::new());
+        };
+        let results = reader.flush_and_drain();
+        if self.install_live_results(view, results)? {
+            let changed = self.publication.update(&mut self.one)?;
+            self.sync_semgen_delta();
+            return Ok(changed);
+        }
+        Ok(BTreeSet::new())
+    }
+
+    #[cfg(feature = "encoder")]
+    pub fn live_reader_stats(&self) -> Option<LiveReaderStats> {
+        self.live_reader.as_ref().map(AsyncLiveReader::stats)
+    }
+
+    pub fn cross_venue_stats(&self) -> CrossVenueStats {
+        self.one.cross_venue_stats()
+    }
+
+    /// Advance System One by one fold transition already applied to `view` at exclusive `cut`.
+    /// Returns the set of clauses whose lowered representation changed.
+    pub fn apply_step(
+        &mut self,
+        view: &View,
+        cut: u64,
+        events: &[Event],
+    ) -> Result<BTreeSet<ClauseId>, String> {
+        let mut live_installed = false;
+        #[cfg(feature = "encoder")]
+        {
+            if let Some(reader) = self.live_reader.as_ref() {
+                let completed = reader.try_drain();
+                if !completed.is_empty() {
+                    live_installed = self.install_live_results(view, completed)?;
+                }
+            }
+        }
+        let relevant =
+            events.iter().any(event_touches_system_one) || self.one.term_clock_crosses(view);
+        if !relevant && !live_installed {
+            self.cut = cut;
+            return Ok(BTreeSet::new());
+        }
+        if relevant {
+            self.one.apply_transition(view, events.iter())?;
+        }
+        #[cfg(feature = "encoder")]
+        {
+            self.dispatch_live_jobs();
+        }
+        let changed = self.publication.update(&mut self.one)?;
+        self.cut = cut;
+        #[cfg(feature = "encoder")]
+        {
+            self.sync_semgen_delta();
+        }
+        #[cfg(not(feature = "encoder"))]
+        {
+            let rev = self.publication.delta().revision;
+            if rev != self.last_semgen_rev {
+                self.last_semgen_rev = rev;
+                let (upserts, removals) = self
+                    .publication
+                    .semgens_for_changed(&self.publication.delta().changed_claims);
+                for key_hash in removals {
+                    self.semgens.remove(&key_hash);
+                    self.pending_upserts.remove(&key_hash);
+                    self.pending_removals.insert(key_hash);
+                }
+                for (key_hash, digest) in upserts {
+                    self.semgens.insert(key_hash, digest);
+                    self.pending_removals.remove(&key_hash);
+                    self.pending_upserts.insert(key_hash, digest);
+                }
             }
         }
         Ok(changed)
@@ -333,5 +491,27 @@ mod tests {
             snap.lowered.credal_factors.len()
         );
         assert_eq!(semgens, cold.semgens_for_claims(None));
+
+        // Catch #1 locking test: installing a cross-venue link before any cross-venue pair settles
+        // (`resolved_pairs == 0`) must register the link cleanly without triggering
+        // `WallAuthority::validate()` error ("no settled pair has no measure").
+        let first_claim = snap.lowered.claims[0].claim.clone();
+        let peer_claim = ClaimKey {
+            registry: "polymarket-us/market".to_owned(),
+            code: "pmus-nyc-high-temp".to_owned(),
+        };
+        assert!(
+            direct
+                .one_mut()
+                .install_cross_venue_link(
+                    first_claim,
+                    peer_claim,
+                    crate::semantic::cross_venue::CrossVenueLinkKind::SameYes,
+                    "semarb/gliner2.5/test".to_owned(),
+                )
+                .expect("unmeasured cross-venue link must not fail WallAuthority::validate")
+        );
+        assert_eq!(direct.cross_venue_stats().links, 1);
+        assert_eq!(direct.cross_venue_stats().resolved_pairs, 0);
     }
 }

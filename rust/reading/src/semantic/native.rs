@@ -1,5 +1,8 @@
 //! Immutable native-reader proposals. No model runtime, socket or inference in
 //! the fold. Scores retain their exact f32 bits and never become probabilities.
+#[cfg(feature = "encoder")]
+pub mod live_reader;
+
 use super::{egraph::Work, graph::ByteSpan, live::SystemOne};
 use crate::{corpus::Bodies, safetensors::hex, source_text::SourceText};
 use serde_json::Value;
@@ -52,12 +55,12 @@ pub struct DocumentClassification {
 }
 
 #[derive(PartialEq, Eq)]
-pub(super) struct DocumentProposals {
+pub struct DocumentProposals {
     pub digest: [u8; 32],
     pub spans: Vec<DocumentSpan>,
     pub links: Vec<DocumentEvidence>,
     pub classifications: Vec<DocumentClassification>,
-    pub candidates: super::observed::Candidates,
+    pub(super) candidates: super::observed::Candidates,
 }
 
 pub(super) type Proposals = Vec<Arc<DocumentProposals>>;
@@ -65,6 +68,7 @@ pub(super) type Proposals = Vec<Arc<DocumentProposals>>;
 #[derive(Default)]
 pub(super) struct Index {
     pub(super) pin: Option<[u8; 32]>,
+    pub(super) live_enabled: bool,
     model: [u8; 32],
     roles: Vec<[String; 3]>,
     shards: BTreeMap<String, Value>,
@@ -379,19 +383,54 @@ impl Index {
         Ok(())
     }
 
+    pub(super) fn enable_live_reading(&mut self) {
+        self.live_enabled = true;
+    }
+
+    pub(super) fn has_shard(&self, document: &[u8; 32]) -> bool {
+        self.bound.contains_key(document) || self.shards.contains_key(&hex(document))
+    }
+
+    pub(super) fn has_inline(&self, text_digest: &[u8; 32]) -> bool {
+        self.inline_bound.contains_key(text_digest)
+            || self.partition_shards.contains_key(&hex(text_digest))
+    }
+
+    pub(super) fn install_live_document(&mut self, proposals: Arc<DocumentProposals>) -> bool {
+        let key = proposals.digest;
+        if self.bound.get(&key) == Some(&proposals) {
+            return false;
+        }
+        Arc::make_mut(&mut self.missing).remove(&key);
+        self.abstained += usize::from(proposals.spans.is_empty());
+        self.spans += proposals.spans.len();
+        self.proposed += proposals.links.len();
+        self.bound.insert(key, proposals);
+        true
+    }
+
+    pub(super) fn install_live_inline(&mut self, proposals: Arc<DocumentProposals>) -> bool {
+        let key = proposals.digest;
+        if self.inline_bound.get(&key) == Some(&proposals) {
+            return false;
+        }
+        self.inline_bound.insert(key, proposals);
+        true
+    }
+
     /// Verify and bind an inline text's pinned zero-decode partition shard, when present in the
-    /// edition manifest. Absence is not an error and never marks an external document missing.
+    /// edition manifest, or return a live-read inline classification when already installed.
     pub(super) fn verify_inline(
         &mut self,
         text: &str,
     ) -> Result<Option<Arc<DocumentProposals>>, String> {
-        let Some(model) = self.partition_model else {
-            return Ok(None);
-        };
         let key = digest(text.as_bytes());
         if let Some(existing) = self.inline_bound.get(&key) {
             return Ok(Some(Arc::clone(existing)));
         }
+        let Some(model) = self.partition_model else {
+            return Ok(None);
+        };
         let key_hex = hex(&key);
         let Some(shard) = self.partition_shards.get(&key_hex) else {
             return Ok(None);
