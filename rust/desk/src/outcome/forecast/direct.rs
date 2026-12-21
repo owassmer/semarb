@@ -76,14 +76,16 @@ const DEFAULT_DECLARED_ONE_IN: u64 = 64;
 const DEFAULT_EVICT_EVERY_STEPS: u64 = 4_096;
 // classified(measured_machine): retained recent ended Agreement exemplars in recall memory
 const DEFAULT_MAX_ENDED_EXEMPLARS: usize = 2_048;
-// classified(measured_machine): maximum uncoded subjects extracted per hot-path step so "one-view" stays sub-ms
-const MAX_UNCODED_PER_STEP: usize = 16;
+// classified(measured_machine): maximum uncoded subjects extracted per background slice so each CPU DeBERTa turn stays <250 ms and never starves live Issue::predict
+const MAX_UNCODED_PER_STEP: usize = 4;
 // classified(measured_machine): maximum DeBERTa coding batch per worker slice so live Issue::predict stays responsive
 const WORKER_CODING_BATCH: usize = 32;
 // classified(measured_machine): maximum in-flight neural probe batches queued before shedding excess live probes (never dropping control events)
 const MAX_INFLIGHT_PROBES: usize = 8;
 // classified(measured_machine): single-leg probe shedding threshold reserving priority slots below MAX_INFLIGHT_PROBES for coupled multi-leg candidates
 const MAX_INFLIGHT_SINGLE_PROBES: usize = 6;
+// classified(measured_machine): maximum concurrent background DeBERTa coding slices so bulk genesis coding never piles up in the worker FIFO ahead of live Issue::predict
+const MAX_INFLIGHT_CODING: usize = 1;
 // classified(measured_machine): cap live-tick book requests per folded transition so snapshot bursts never flood a single step
 const MAX_LIVE_BOOK_REQUESTS_PER_STEP: usize = 4;
 // classified(measured_machine): cap on-demand coupled candidate requests per folded transition
@@ -394,6 +396,13 @@ struct PreparedJointIssue {
     subjects: Vec<Subject>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodingDrain {
+    None,
+    PriorityOnly,
+    Any,
+}
+
 struct ZStarWork {
     cut: u64,
     next_cut: u64,
@@ -401,6 +410,7 @@ struct ZStarWork {
     serving: bool,
     began_run: bool,
     is_probe: bool,
+    has_coding: bool,
     uncoded: Vec<(usize, u64, Vec<Text>)>,
     actions: Vec<PreparedAction>,
     joint_issues: Vec<PreparedJointIssue>,
@@ -635,6 +645,7 @@ impl Frontend {
         serving: bool,
         allow_sync_coding: bool,
         shed_live_probes: bool,
+        coding_drain: CodingDrain,
     ) -> Result<ZStarWork, String> {
         let t = &step.transition;
         let cut = t.cut;
@@ -864,11 +875,34 @@ impl Frontend {
             }
         }
 
-        let uncoded = if !allow_sync_coding && !shed_live_probes && self.history.uncoded_len() > 0 {
-            self.history
-                .drain_uncoded(&folded.view, &self.processor, MAX_UNCODED_PER_STEP)?
-        } else {
+        let has_live_actions = actions.iter().any(|a| a.observation.is_some());
+        let uncoded = if allow_sync_coding {
             Vec::new()
+        } else {
+            match coding_drain {
+                CodingDrain::None => Vec::new(),
+                CodingDrain::PriorityOnly => self.history.drain_priority_uncoded(
+                    &folded.view,
+                    &self.processor,
+                    MAX_UNCODED_PER_STEP,
+                )?,
+                CodingDrain::Any if has_live_actions => self.history.drain_priority_uncoded(
+                    &folded.view,
+                    &self.processor,
+                    MAX_UNCODED_PER_STEP,
+                )?,
+                CodingDrain::Any => {
+                    if self.history.uncoded_len() > 0 {
+                        self.history.drain_uncoded(
+                            &folded.view,
+                            &self.processor,
+                            MAX_UNCODED_PER_STEP,
+                        )?
+                    } else {
+                        Vec::new()
+                    }
+                }
+            }
         };
 
         if self.evict_every_steps > 0 && self.stats.steps.is_multiple_of(self.evict_every_steps) {
@@ -877,8 +911,8 @@ impl Frontend {
                 u64::try_from(evicted).map_err(|_| "evicted track count overflow")?;
         }
 
-        let has_live_actions = actions.iter().any(|a| a.observation.is_some());
-        let is_probe = has_live_actions || !uncoded.is_empty();
+        let has_coding = !uncoded.is_empty();
+        let is_probe = has_live_actions;
 
         Ok(ZStarWork {
             cut,
@@ -887,6 +921,7 @@ impl Frontend {
             serving: active_serving,
             began_run,
             is_probe,
+            has_coding,
             uncoded,
             actions,
             joint_issues: Vec::new(),
@@ -896,6 +931,7 @@ impl Frontend {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_live_candidates(
         &mut self,
         folded: &Folded,
@@ -904,6 +940,7 @@ impl Frontend {
         chain: Digest,
         allow_sync_coding: bool,
         shed_live_probes: bool,
+        allow_priority_coding: bool,
     ) -> Result<Option<ZStarWork>, String> {
         if candidates.is_empty() || !self.last_step_serving {
             return Ok(None);
@@ -1160,9 +1197,15 @@ impl Frontend {
             }
         }
 
-        let uncoded = if !allow_sync_coding && self.history.uncoded_len() > 0 {
-            self.history
-                .drain_uncoded(&folded.view, &self.processor, MAX_UNCODED_PER_STEP)?
+        let uncoded = if !allow_sync_coding
+            && allow_priority_coding
+            && self.history.priority_uncoded_len() > 0
+        {
+            self.history.drain_priority_uncoded(
+                &folded.view,
+                &self.processor,
+                MAX_UNCODED_PER_STEP,
+            )?
         } else {
             Vec::new()
         };
@@ -1171,7 +1214,8 @@ impl Frontend {
         }
         let requested = u64::try_from(joint_issues.len()).map_err(|_| "candidate count")?;
         self.stats.candidate_requests += requested;
-        let is_probe = !joint_issues.is_empty() || !uncoded.is_empty();
+        let is_probe = !joint_issues.is_empty();
+        let has_coding = !uncoded.is_empty();
         Ok(Some(ZStarWork {
             cut: t.cut,
             next_cut,
@@ -1179,6 +1223,7 @@ impl Frontend {
             serving: true,
             began_run: false,
             is_probe,
+            has_coding,
             uncoded,
             actions: Vec::new(),
             joint_issues,
@@ -1626,9 +1671,16 @@ impl DirectZStar {
         chain: Digest,
         serving: bool,
     ) -> Result<Vec<Publication>, String> {
-        let work = self
-            .frontend
-            .prepare_step(env, folded, step, chain, serving, true, false)?;
+        let work = self.frontend.prepare_step(
+            env,
+            folded,
+            step,
+            chain,
+            serving,
+            true,
+            false,
+            CodingDrain::None,
+        )?;
         let (_, emitted) = self.worker.process(work)?;
         self.worker.report.support_errors = self.frontend.support_errors.clone();
         Ok(emitted)
@@ -1644,9 +1696,15 @@ impl DirectZStar {
         transition: &Transition,
         chain: Digest,
     ) -> Result<Vec<Publication>, String> {
-        let Some(work) = self
-            .frontend
-            .prepare_live_candidates(folded, candidates, transition, chain, true, false)?
+        let Some(work) = self.frontend.prepare_live_candidates(
+            folded,
+            candidates,
+            transition,
+            chain,
+            true,
+            false,
+            false,
+        )?
         else {
             return Ok(Vec::new());
         };
@@ -1735,6 +1793,7 @@ pub struct AsyncDirectZStar {
     work_tx: Option<mpsc::Sender<WorkerMsg>>,
     codes_rx: mpsc::Receiver<CodedBatch>,
     inflight_probes: Arc<AtomicUsize>,
+    inflight_coding: Arc<AtomicUsize>,
     shutting_down: Arc<AtomicBool>,
     published: Arc<Mutex<PublishedState>>,
     worker_handle: Option<JoinHandle<()>>,
@@ -1754,10 +1813,12 @@ impl AsyncDirectZStar {
         let (work_tx, work_rx) = mpsc::channel::<WorkerMsg>();
         let (codes_tx, codes_rx) = mpsc::channel::<CodedBatch>();
         let inflight_probes = Arc::new(AtomicUsize::new(0));
+        let inflight_coding = Arc::new(AtomicUsize::new(0));
         let shutting_down = Arc::new(AtomicBool::new(false));
 
         let worker_published = Arc::clone(&initial_published);
         let worker_inflight = Arc::clone(&inflight_probes);
+        let worker_coding = Arc::clone(&inflight_coding);
         let worker_shutting_down = Arc::clone(&shutting_down);
         let worker_handle = thread::Builder::new()
             .name("one-view-zstar".to_owned())
@@ -1767,6 +1828,7 @@ impl AsyncDirectZStar {
                     match msg {
                         WorkerMsg::Step(mut work) => {
                             let is_probe = work.is_probe;
+                            let has_coding = work.has_coding;
                             if fatal.is_none() {
                                 // During clean shutdown, drop queued background DeBERTa coding
                                 // and new probe predictions immediately while still persisting
@@ -1805,6 +1867,9 @@ impl AsyncDirectZStar {
                             if is_probe {
                                 worker_inflight.fetch_sub(1, Ordering::AcqRel);
                             }
+                            if has_coding {
+                                worker_coding.fetch_sub(1, Ordering::AcqRel);
+                            }
                         }
                         WorkerMsg::Flush(reply) => {
                             let res = match &fatal {
@@ -1834,6 +1899,7 @@ impl AsyncDirectZStar {
             work_tx: Some(work_tx),
             codes_rx,
             inflight_probes,
+            inflight_coding,
             shutting_down,
             published: initial_published,
             worker_handle: Some(worker_handle),
@@ -1869,8 +1935,16 @@ impl AsyncDirectZStar {
             return Err(format!("one-view-zstar worker: {err}"));
         }
 
-        let shed_live_probes =
-            self.inflight_probes.load(Ordering::Acquire) >= MAX_INFLIGHT_SINGLE_PROBES;
+        let probes_in_flight = self.inflight_probes.load(Ordering::Acquire);
+        let coding_in_flight = self.inflight_coding.load(Ordering::Acquire);
+        let shed_live_probes = probes_in_flight >= MAX_INFLIGHT_SINGLE_PROBES;
+        let coding_drain = if coding_in_flight >= MAX_INFLIGHT_CODING {
+            CodingDrain::None
+        } else if probes_in_flight > 0 {
+            CodingDrain::PriorityOnly
+        } else {
+            CodingDrain::Any
+        };
         let work = self.frontend.prepare_step(
             env,
             folded,
@@ -1879,6 +1953,7 @@ impl AsyncDirectZStar {
             serving,
             false,
             shed_live_probes,
+            coding_drain,
         )?;
 
         let mut needs_journal_replay = false;
@@ -1891,10 +1966,11 @@ impl AsyncDirectZStar {
             let _ = self.frontend.replayed_cuts.pop_first();
             needs_journal_replay = true;
         }
-        // Always deliver steps carrying live probes, panel actions/labels, invalidations,
-        // run boundaries, or due durable-journal catch-up cuts; skip empty idle catch-up ticks
-        // so restart replay never allocates millions of no-op `Box<ZStarWork>` queue entries.
+        // Always deliver steps carrying live probes, background coding slices, panel
+        // actions/labels, invalidations, run boundaries, or due durable-journal catch-up cuts;
+        // skip empty idle catch-up ticks so restart replay never allocates no-op queue entries.
         let needs_worker = work.is_probe
+            || work.has_coding
             || !work.actions.is_empty()
             || !work.labels.is_empty()
             || !work.invalidations.is_empty()
@@ -1903,6 +1979,9 @@ impl AsyncDirectZStar {
         if needs_worker {
             if work.is_probe {
                 self.inflight_probes.fetch_add(1, Ordering::AcqRel);
+            }
+            if work.has_coding {
+                self.inflight_coding.fetch_add(1, Ordering::AcqRel);
             }
             let tx = self
                 .work_tx
@@ -1935,6 +2014,8 @@ impl AsyncDirectZStar {
         }
         let shed_live_probes =
             self.inflight_probes.load(Ordering::Acquire) >= MAX_INFLIGHT_PROBES;
+        let allow_priority_coding =
+            self.inflight_coding.load(Ordering::Acquire) < MAX_INFLIGHT_CODING;
         let Some(work) = self.frontend.prepare_live_candidates(
             folded,
             candidates,
@@ -1942,6 +2023,7 @@ impl AsyncDirectZStar {
             chain,
             false,
             shed_live_probes,
+            allow_priority_coding,
         )?
         else {
             return Ok(0);
@@ -1949,6 +2031,9 @@ impl AsyncDirectZStar {
         let queued = work.joint_issues.len();
         if work.is_probe {
             self.inflight_probes.fetch_add(1, Ordering::AcqRel);
+        }
+        if work.has_coding {
+            self.inflight_coding.fetch_add(1, Ordering::AcqRel);
         }
         let tx = self
             .work_tx

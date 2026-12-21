@@ -669,6 +669,40 @@ impl History {
         self.priority_uncoded.len() + self.uncoded.len()
     }
 
+    /// Number of actively queried (`own_row`/`declared_rows`) and live `Reported` priority
+    /// subjects waiting ahead of bulk cold-boot genesis listings.
+    pub fn priority_uncoded_len(&self) -> usize {
+        self.priority_uncoded.len()
+    }
+
+    /// Extract up to `max_subjects` actively queried / live `Reported` priority subjects without
+    /// pulling bulk cold-boot `uncoded` listings.
+    pub fn drain_priority_uncoded(
+        &mut self,
+        view: &View,
+        processor: &Processor,
+        max_subjects: usize,
+    ) -> Result<Vec<(usize, u64, Vec<Text>)>, String> {
+        if self.priority_uncoded.is_empty() || max_subjects == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut seen_rows = BTreeSet::new();
+        let mut prio = std::mem::take(&mut self.priority_uncoded);
+        let res = self.drain_queue(
+            &mut prio,
+            true,
+            view,
+            processor,
+            max_subjects,
+            &mut seen_rows,
+            &mut out,
+        );
+        self.priority_uncoded = prio;
+        res?;
+        Ok(out)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn drain_queue(
         &mut self,
@@ -2541,9 +2575,33 @@ mod tests {
                 valid_at: None,
             },
         )?;
+        // Give one active FRESH-1 listing a live book so it enters bulk `uncoded` (not
+        // `priority_uncoded`), proving `priority_uncoded_len` stays strictly isolated from bulk.
+        apply_ev(
+            &mut h,
+            5_001,
+            Event::BookSnapshot {
+                origin: "test".into(),
+                stream_id: 1,
+                listing: Agreement::of(Scoped::of(b"test", b"FRESH-1")),
+                extent: exact::schema::BookExtent::Full,
+                bids: vec![exact::schema::BookLevel {
+                    price: Q::from_u64(1),
+                    qty: Q::from_u64(10),
+                }],
+                asks: Vec::new(),
+                sequence: None,
+            },
+        )?;
         assert!(
             h.priority_uncoded.iter().any(|(s, _)| matches!(s, Subject::Reported { .. })),
             "live registered Reported feed must enter priority_uncoded ahead of bulk FIFO"
+        );
+        assert!(
+            h.priority_uncoded_len() >= 2 && h.uncoded_len() > h.priority_uncoded_len(),
+            "priority_uncoded_len ({}) must stay strictly isolated from bulk cold-boot uncoded backlog (total={})",
+            h.priority_uncoded_len(),
+            h.uncoded_len(),
         );
         Ok(())
     }
