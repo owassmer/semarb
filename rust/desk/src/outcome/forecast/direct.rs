@@ -19,7 +19,7 @@ use std::{
     io::{BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc, Mutex,
     },
     thread::{self, JoinHandle},
@@ -1735,6 +1735,7 @@ pub struct AsyncDirectZStar {
     work_tx: Option<mpsc::Sender<WorkerMsg>>,
     codes_rx: mpsc::Receiver<CodedBatch>,
     inflight_probes: Arc<AtomicUsize>,
+    shutting_down: Arc<AtomicBool>,
     published: Arc<Mutex<PublishedState>>,
     worker_handle: Option<JoinHandle<()>>,
 }
@@ -1753,18 +1754,28 @@ impl AsyncDirectZStar {
         let (work_tx, work_rx) = mpsc::channel::<WorkerMsg>();
         let (codes_tx, codes_rx) = mpsc::channel::<CodedBatch>();
         let inflight_probes = Arc::new(AtomicUsize::new(0));
+        let shutting_down = Arc::new(AtomicBool::new(false));
 
         let worker_published = Arc::clone(&initial_published);
         let worker_inflight = Arc::clone(&inflight_probes);
+        let worker_shutting_down = Arc::clone(&shutting_down);
         let worker_handle = thread::Builder::new()
             .name("one-view-zstar".to_owned())
             .spawn(move || {
                 let mut fatal: Option<String> = None;
                 for msg in work_rx {
                     match msg {
-                        WorkerMsg::Step(work) => {
+                        WorkerMsg::Step(mut work) => {
                             let is_probe = work.is_probe;
                             if fatal.is_none() {
+                                // During clean shutdown, drop queued background DeBERTa coding
+                                // and new probe predictions immediately while still persisting
+                                // already-arrived outcomes, censors, retractions, and invalidations.
+                                if worker_shutting_down.load(Ordering::Acquire) {
+                                    work.uncoded.clear();
+                                    work.actions.clear();
+                                    work.joint_issues.clear();
+                                }
                                 match worker.process(*work) {
                                     Ok((coded, changed_pubs)) => {
                                         if let Some(batch) = coded {
@@ -1823,6 +1834,7 @@ impl AsyncDirectZStar {
             work_tx: Some(work_tx),
             codes_rx,
             inflight_probes,
+            shutting_down,
             published: initial_published,
             worker_handle: Some(worker_handle),
         })
@@ -2034,6 +2046,7 @@ impl AsyncDirectZStar {
 
 impl Drop for AsyncDirectZStar {
     fn drop(&mut self) {
+        self.shutting_down.store(true, Ordering::Release);
         self.work_tx.take();
         if let Some(handle) = self.worker_handle.take() {
             let _ = handle.join();
