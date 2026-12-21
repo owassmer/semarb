@@ -160,7 +160,7 @@ pub struct LatencyRegistry {
     next_watch: AtomicU64,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct Watched {
     origin: String,
     endpoint: String,
@@ -169,7 +169,7 @@ struct Watched {
     socket: ShutdownHandle,
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 struct Watched;
 
 /// A connection being watched: while this is held, each latency report states the kernel's
@@ -225,7 +225,7 @@ impl LatencyRegistry {
         socket: ShutdownHandle,
     ) -> RouteWatch {
         let id = self.next_watch.fetch_add(1, Ordering::Relaxed);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let entry = Watched {
             origin: origin.to_owned(),
             endpoint: endpoint.to_owned(),
@@ -233,7 +233,7 @@ impl LatencyRegistry {
             kernel_stamps,
             socket,
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let entry = {
             let _ = (endpoint, stream_id, kernel_stamps, socket);
             Watched
@@ -259,7 +259,7 @@ impl LatencyRegistry {
     }
 
     /// One row per watched connection the kernel states a round trip for, as of now.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn sample_routes(&self) -> Vec<Value> {
         let mut rows = Vec::new();
         let watched = self.watched.lock().expect("watched routes");
@@ -292,7 +292,7 @@ impl LatencyRegistry {
         rows
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn sample_routes(&self) -> Vec<Value> {
         self.pending_initial_route.store(false, Ordering::Release);
         Vec::new()
@@ -427,8 +427,13 @@ mod tests {
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().expect("local addr");
-        let stream_a = std::net::TcpStream::connect(addr).expect("connect a");
-        let _peer_a = listener.accept().expect("accept a");
+        let mut stream_a = std::net::TcpStream::connect(addr).expect("connect a");
+        let (mut peer_a, _) = listener.accept().expect("accept a");
+        std::io::Write::write_all(&mut stream_a, b"p").expect("write ping");
+        let mut buf = [0u8; 1];
+        std::io::Read::read_exact(&mut peer_a, &mut buf).expect("read ping");
+        std::io::Write::write_all(&mut peer_a, b"q").expect("write pong");
+        std::io::Read::read_exact(&mut stream_a, &mut buf).expect("read pong");
         let _watch_a = reg.watch(
             "kalshi",
             "api.elections.kalshi.com",
@@ -442,9 +447,9 @@ mod tests {
         );
 
         let report = reg.drain_report_json();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let bytes = report.expect("linux loopback socket reports tcp_rtt immediately");
+            let bytes = report.expect("linux/macos loopback socket reports tcp_rtt immediately");
             let val: Value = serde_json::from_slice(&bytes).expect("valid json");
             let routes = val["routes"].as_array().expect("routes array");
             assert!(
@@ -486,7 +491,7 @@ mod tests {
                 "newly connected origin must trigger immediate runtime/latency emission"
             );
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = report;
             assert!(!reg.has_pending_initial_route());

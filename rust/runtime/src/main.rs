@@ -27,7 +27,10 @@ use capture::pinning::Plan;
 use capture::{run_with_one_view, CaptureConfig, StopSignal, TwsConfig};
 use desk::engine::{DecisionOutput, Engine, PreparedCut};
 use desk::outcome::forecast::calibration::Design;
-use desk::outcome::forecast::direct::{DirectZStar, DirectZStarConfig};
+use desk::outcome::forecast::direct::{
+    AsyncDirectZStar, DirectZStar, DirectZStarConfig, PUBLICATIONS_FILE,
+};
+use desk::outcome::forecast::reader::parse_designs;
 use intake::guards::GuardBook;
 use intake::{Fold, FoldOutcome};
 use reading::semantic::direct::DirectSystemOne;
@@ -96,21 +99,21 @@ impl ZStarArgsBuilder {
 }
 
 fn load_zstar_designs(paths: &[PathBuf]) -> Result<Vec<Design>, String> {
-    let mut designs = Vec::with_capacity(paths.len());
+    let mut designs = Vec::new();
     for path in paths {
         let bytes = fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
-        let design: Design = serde_json::from_slice(&bytes)
+        let parsed = parse_designs(&bytes)
             .map_err(|err| format!("parse zstar design {}: {err}", path.display()))?;
-        designs.push(design);
+        designs.extend(parsed);
     }
     Ok(designs)
 }
 
-fn open_direct_zstar(
+fn build_zstar_config(
+    tape_dir: &Path,
     tape_id: [u8; 32],
-    blobs: BlobStore,
     args: &ZStarArgs,
-) -> Result<DirectZStar, String> {
+) -> Result<DirectZStarConfig, String> {
     let designs = load_zstar_designs(&args.design_paths)?;
     let mut cfg = DirectZStarConfig::default_live(
         tape_id,
@@ -120,7 +123,28 @@ fn open_direct_zstar(
     cfg.device = args.device.clone();
     cfg.readings_dir = args.readings_dir.clone();
     cfg.designs = designs;
+    cfg.journal_path = Some(tape_dir.join(PUBLICATIONS_FILE));
+    Ok(cfg)
+}
+
+fn open_direct_zstar(
+    tape_dir: &Path,
+    tape_id: [u8; 32],
+    blobs: BlobStore,
+    args: &ZStarArgs,
+) -> Result<DirectZStar, String> {
+    let cfg = build_zstar_config(tape_dir, tape_id, args)?;
     DirectZStar::open(cfg, blobs)
+}
+
+fn spawn_async_zstar(
+    tape_dir: &Path,
+    tape_id: [u8; 32],
+    blobs: BlobStore,
+    args: &ZStarArgs,
+) -> Result<AsyncDirectZStar, String> {
+    let cfg = build_zstar_config(tape_dir, tape_id, args)?;
+    AsyncDirectZStar::spawn(cfg, blobs)
 }
 
 fn envelope_tape_id(tape_dir: &Path, env: &Envelope) -> Result<[u8; 32], String> {
@@ -334,10 +358,11 @@ impl SolveQueue {
         })
     }
 
-    fn push_latest(&self, chain: [u8; 32], cut: PreparedCut) {
+    fn push_latest(&self, chain: [u8; 32], cut: PreparedCut) -> Option<PreparedCut> {
         let mut guard = self.slot.lock().expect("solve queue poisoned");
-        *guard = Some((chain, cut));
+        let evicted = guard.replace((chain, cut)).map(|(_, prev)| prev);
         self.ready.notify_one();
+        evicted
     }
 
     fn take_or_wait(&self, stop: &StopSignal) -> Option<([u8; 32], PreparedCut)> {
@@ -368,7 +393,7 @@ struct LiveConsumer {
     evict_ended: bool,
     s1: Option<DirectSystemOne>,
     zstar_args: Option<ZStarArgs>,
-    zstar: Option<DirectZStar>,
+    zstar: Option<AsyncDirectZStar>,
     engine: Engine,
     guards: Arc<Mutex<Option<Arc<GuardBook>>>>,
     queue: Arc<SolveQueue>,
@@ -401,11 +426,16 @@ impl StepConsumer for LiveConsumer {
         if let Some(args) = &self.zstar_args {
             if self.zstar.is_none() {
                 let tape_id = envelope_tape_id(&self.tape_dir, env)?;
-                self.zstar = Some(open_direct_zstar(tape_id, self.blobs.clone(), args)?);
+                self.zstar = Some(spawn_async_zstar(
+                    &self.tape_dir,
+                    tape_id,
+                    self.blobs.clone(),
+                    args,
+                )?);
             }
         }
         if let Some(zstar) = self.zstar.as_mut() {
-            let _ = zstar.observe_step(env, folded, outcome, chain, live && at_head)?;
+            zstar.observe_step(env, folded, outcome, chain, live)?;
         }
         self.engine.observe_step(env, folded, outcome)?;
         if live && at_head {
@@ -422,7 +452,9 @@ impl StepConsumer for LiveConsumer {
                 self.engine
                     .prepare_cut(folded, chain, &sem_snap, &zstar_bounds, issued)?
             {
-                self.queue.push_latest(chain, prepared);
+                if let Some(evicted) = self.queue.push_latest(chain, prepared) {
+                    self.engine.requeue_unsolved(evicted);
+                }
             }
         }
         Ok(())
@@ -724,7 +756,12 @@ fn replay_tape(opts: ReplayOptions) -> Result<serde_json::Value, String> {
     let mut zstar = match &opts.zstar {
         Some(args) => {
             let tape_id = desk::source_epoch(&opts.tape_dir)?;
-            Some(open_direct_zstar(tape_id, blobs.clone(), args)?)
+            Some(open_direct_zstar(
+                &opts.tape_dir,
+                tape_id,
+                blobs.clone(),
+                args,
+            )?)
         }
         None => None,
     };

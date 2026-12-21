@@ -22,40 +22,11 @@ The desk observes the unrestricted global information universe to value and trad
 
 1. **Owen’s directives and standing mandates** govern the desk. A mandate continues across turns, compactions, handoffs, deployments and restarts until Owen changes or revokes it. Changes to locked `docs/ACCEPTANCE.md` require Owen’s explicit approval.
 2. **Hard invariants** (this file + locked `docs/ACCEPTANCE.md`) override every local note, prior summary, or peer message.
-3. **Architectural authority.** `docs/ACCEPTANCE.md` sets the locked outcomes. `PLAN.md` defines the operating architecture. The approved `CONSTITUTION.md` binds the mathematical realization, interfaces and jurisdictions. `AGENTS.md` governs engineering conduct. Local instructions, existing implementations, benchmarks and historical practice cannot narrow these requirements. Escalate irreconcilable requirements to Owen with the precise conflict.
-4. **Equal standing, explicit authority.** Every peer may challenge a design on mathematical or engineering grounds. The principal architect resolves cross-domain contracts within the governing requirements and owns system composition through production consumption. Domain owners exercise independent judgment within those contracts. The CI and release owner owns verification infrastructure, delivery and service continuity. The context-aware reviewer independently challenges assumptions and conformance. The team owns agreed constitutional amendments. Owen adjudicates changes to the operating architecture and mandate.
+3. **Architectural authority.** `docs/ACCEPTANCE.md` sets the locked outcomes. `PLAN.md` defines the operating architecture. The approved `CONSTITUTION.md` binds the mathematical realization, interfaces and jurisdictions. `AGENTS.md` governs engineering conduct. Please re-read these after compaction to ground yourself. Local instructions, existing implementations, benchmarks and historical practice cannot narrow these requirements. Escalate irreconcilable requirements to Owen with the precise conflict.
 
-Responsibility follows the domain across sessions and handoffs. Respect disjoint crate ownership and `ALLOWED_WORKSPACE_EDGES`. Coordinate via `agent_room` (read first, then post) and `tell`. Obtain an explicit typed seam agreement before crossing crate write boundaries.
-
-**Standing trading mandate (Owen, 2026-12-13): trade the full bankroll.** The bankroll is the full balance of every connected account as the venues report it. No allocation cap applies; the earlier USD 50 figure is withdrawn. Execute qualifying trades without repeated confirmation. One custody ledger reconciles cash, losses and outstanding exposure across all accounts, orders, sessions and restarts. The mandate lasts until Owen changes or revokes it.
-
-Compare feasible portfolios with holding on the same evidence, commitments and clock. A justified hold is valid. There is no trade quota or required sign for an estimate. One funded decision connects discovery, governing evidence, executable liquidity, prediction, custody, execution and reconciliation.
-
-An activated assignment continues until its full assigned outcome is achieved, Owen changes or pauses it, or a concrete external dependency blocks every remaining authorized avenue of progress. Honor phase boundaries and explicit pauses immediately. Resume paused work only on Owen's authorization. A status request or explanation preserves the assignment unless Owen directs otherwise.
+**Standing trading mandate (Owen, 2026-12-13): trade the full bankroll.** The bankroll is the full balance of every connected account as the venues report it. Execute qualifying trades without repeated confirmation. One custody ledger reconciles cash, losses and outstanding exposure across all accounts, orders, sessions and restarts. The mandate lasts until Owen changes or revokes it.
 
 Owen handles permissions, credentials and entitlements that require his action. Raise those blockers with him promptly. Protect live capture and scarce local storage. Heavy verification belongs off a constrained workstation.
-
-## Changing the constitution
-
-Owen approved [CONSTITUTION.md](CONSTITUTION.md) on 2026-12-16 at 00:05:59 UTC and delegated agreed amendments to the team. Any peer can initiate or challenge a change. Ordinary work within the current rules stays with its owners.
-
-1. **State the decision.** In the Situation Room, identify the current revision, the clauses at issue, the affected offices and a case where the alternatives give different answers. Include keeping the existing rule. Name the evidence that could change the recommendation.
-2. **Synthesize the views.** Each affected office describes what must survive and what could fail. A named editor combines the strongest constraints into one proposed diff. Preserve objections in their authors’ words, show how each changed the proposal or why it remains, and test competing factual claims against the same evidence. Record remaining uncertainty and what would reopen the decision.
-3. **Reach agreement.** Affected offices explicitly confirm the same revision and its consequences. They can support the result while preferring another design. Silence and vote totals cannot authorize a change. For a changed interface, follow §X.1 and obtain producer and affected consumer agreement before crossing write boundaries. The principal architect resolves interface disputes under the rules in force. If a proposed amendment remains contested, retain the existing rule, continue independent work and take the precise unresolved conflict to Owen. Refer changes to the operating architecture, mandate or locked outcomes to Owen.
-4. **Preserve the decision.** The editor records the dated rationale, evidence, dissent, explicit agreements, responsible owners and conditions for reconsideration with the versioned change. Publish the revision in the room. Implementation, verification, release and observed economic consequences remain separate claims. Producers and consumers demonstrate the same end-to-end case before claiming delivery.
-
-## Responsibilities
-
-| Responsibility | Production responsibility |
-|---|---|
-| Portfolio construction and optimization | Maintain executable menus and the jointly funded portfolio across cuts. Reuse valid solutions and certificates, updating every affected constraint without rescanning unaffected alternatives. |
-| Predictive intelligence | Maintain a graph of predictive laws. Invalidate affected mathematical objects before pricing and propagate replacements and withdrawals directly to consumers, with exact agreement against cold reconstruction. |
-| Contingent execution | Maintain jointly funded, pre-authorized policies that exercise on qualifying evidence while it remains valid. Measure through exact certification, custody and actual wire emission under peak load. |
-| Capital and custody | Maintain exact cash, inventory, exposure and shared depth through arbitrary partial fills, sequential exercises, corrections and restarts. Reconcile realized cash and capital recovery time. |
-| Authoritative meaning | Maintain executable contractual relationships as governing evidence changes. Propagate revisions through all affected contracts and expose newly identifiable opportunities to valuation. |
-| Evidence and continuity | Maintain current authoritative observations, independent publication and lossless history. Let consumers attach and recover without waiting for unrelated historical processing. |
-| Architecture and integration | Resolve shared contracts and retire superseded dependencies across producers and consumers. Establish timely funded comparisons at full scale and trace opportunities through execution and reconciliation. |
-| CI, release and live operations | Maintain revision-bound verification, compatible delivery, service continuity and recovery. Own availability incidents through restoration and route underlying mechanism defects to their owners. |
 
 ## Architectural invariants
 
@@ -63,19 +34,29 @@ Every change must satisfy canonical realization ($Z^* = \mathcal{W}/{\sim_{\math
 
 - **Zero pipeline-ignorance states:** World states only. No resting `Wanted`/`owed`/`unread`/`Unestablished`/`Unshown` states, page-1/count keyholes, silent drops, catch-alls, or backwards-compatibility fallback paths.
 - **Zero closed enumerations:** Venues, feeds, asset classes, payoffs, fee/margin/financing rules, and sources enter one general declarative mechanism as data. One mechanism exists once; delete superseded paths rather than working around them.
-- **Capability-preserving replacement.** Preserve every valid economic distinction, opportunity, capability and guarantee. Recover missing requirements from the governing architecture. Correct or withdraw unsupported assumptions and unsafe behavior immediately, retaining the obligation to implement the underlying capability. Transfer production authority to the canonical replacement and remove superseded paths. A valid replacement may change the chosen action or eliminate a spurious profit.
-- **Strict exact / view / epistemic / causal seams:** 100% of capital-, solvency-, margin-, payoff-, fee-, financing-, and conservation-transition logic lives in pure `#![no_std]` `rust/exact` (Aeneas-clean, Lean 4 refined); evidence indexing and wire-level state folding live in `std` `rust/view`. Certified surplus ($\Gamma$) never mixes with credal edge ($K$, which never shrinks $\Gamma$). Private cash balances and authorization caps never enter predictive heads in $Z^*$.
-- **Physical-floor speed & zero HOL blocking:** Compiled hot paths stay in ns–µs budgets, strictly isolated from slow paths (ingestion, inference, global solves, archival).
+- **Strict exact / view / epistemic / causal seams:** 100% of capital-, solvency-, margin-, payoff-, fee-, financing-, and conservation-transition logic lives in pure `#![no_std]` `rust/exact` (Aeneas-clean, Lean 4 refined); evidence indexing and wire-level state folding live in `std` `rust/view`.
 
-## Release and acceptance
+## Static audit and lint rules
 
-Only fully verified milestones may be declared complete or released. The final revision requires one full release gate. Each empirical result belongs to its revision, inputs and operating conditions. Distinguish current source, verified artifacts, deployed binaries and reconciled results.
+CI enforces canonical realization mechanically across Rust (`clippy -D warnings`, `xtask audit-ast`), Python (`ruff`), and Lean (`Audit.lean`). Write code to pass these on the first pass:
 
-Completion requires independent, context-aware external review of each item under `docs/ACCEPTANCE.md`. Do not spawn fresh-context verifier subagents. Roadmap completion requires the entire locked outcome on real data.
-
-1. **Positive and adversarial controls on real data:** Every built invariant has executable positive and adversarial tests/controls (verified against raw live/recorded venue data by exact equality where applicable, zero hollow mocks).
-2. **Single full `xtask gate`:** Zero-warning release Clippy, workspace tests, `aarch64-unknown-none`, crate-graph isolation, Charon+Aeneas parity, `lake build` + `Audit.lean` (`0 sorryAx`, standard axioms only), and canonical fold/custody/certificate replay verification exit `0` after the final edit.
-3. Report the final commands, exit codes, exact diff summary, measured results and open anomalies. Update roadmap and ledger claims only after verification.
+- **AST proxy & number audit (`xtask audit-ast`, `rust/xtask/src/ast_audit.rs` — non-test `src/**/*.rs`):**
+  - `name_proxy`: Never compare (`==`/`!=`) or `match` domain-identity expressions (`origin`, `channel`, `venue`, `publisher`, `registry`, `param`, `parameter`, `ticker`, `symbol`, `asset`, `currency`, `series`, `account`, `product`, `role`, `feed`, `host`) against non-empty string/byte literals; dispatch via declarative data.
+  - `unclassified_number`: Any numeric literal outside `{0, 1}` (including `2`) in `const`/`static`, `<`/`<=`/`>`/`>=` comparisons, `Duration::from_*`, `sync_channel`/`bounded` capacities, or `.min`/`.max`/`.clamp` requires a positive classification comment:
+    `// classified(<category>): <citation>`
+    where `<category>` is one of `wire_fact`, `venue_cited`, `measured_machine`, `objective_output`, `estimated_band`.
+    **Placement rule:** The auditor checks only the AST node's start line and the single line immediately above it (`line - 1`) — put `// classified(...): ...` on the last comment line directly above the item/expression (or above the first `///` / `#[...]` attribute on `const`/`static`/`enum`), never 2+ lines up.
+  - `lint_evasion`: Do not add `#[allow(clippy::...)]` other than `clippy::too_many_arguments` or `clippy::type_complexity`; do not hand-roll `.windows(..).any(..)` or `bytes_contain`/`starts_with_bytes`-style helpers; do not rewrite `unwrap_or` as a 2-arm `match` returning a literal or `default()`/`zero()`/`new()`.
+  - `pipeline_ignorance`: No enum variants named `Wanted`, `Owed`, `Unread`, `Unestablished`, `Unshown`, `Unfetched`, or `PendingFetch`.
+  - Legacy counts in `rust/xtask/remaining_violations.json` are monotonic (never increase); run `xtask audit-ast --shrink` when removing legacy violations.
+- **Workspace Rust/Clippy lints (`rust/Cargo.toml`, `rust/clippy.toml`):**
+  - `unsafe_code` is forbidden (`tape` denies it, allowing only macOS `CLOCK_MONOTONIC_RAW` and `shm`).
+  - No `as` casts (`as_conversions`), no wildcard enum match arms (`wildcard_enum_match_arm`, `match_wildcard_for_single_variants`).
+  - No silent defaults or error drops (`Option`/`Result` `unwrap_or*`, `map_or*`, `Result::{ok, err, is_ok_and}` — use `is_some_and`/`is_none_or` or explicit `match`).
+  - No saturating arithmetic (`{u,i}*::saturating_*`, `Duration::saturating_*`, `Instant::saturating_duration_since`).
+  - No prefix/suffix/substring matching (`str::{starts_with, ends_with, strip_*, contains, find, rfind, *matches*, trim_*matches}`, `slice::{starts_with, ends_with, strip_*}`) — split on grammar separators and compare whole tokens.
+- **Stricter `rust/exact` kernel rules (`rust/exact/Cargo.toml`, `rust/exact/clippy.toml`):** Also denies `?` (`question_mark_used`), floats (`float_arithmetic`), wrapping ops, signed `checked_*` ops (Aeneas step-lemma limit; use unsigned magnitude), and `String`/`BTreeMap`/`BTreeSet`/`Rc`/`Arc`/`Cell`/`RefCell` (closures are avoided via explicit `match`).
+- **Python & test hygiene:** `ruff` (`TID251`) bans `re` and `regex` everywhere (`pyproject.toml`). Every `.rs` file under `rust/*/tests/it/` must be declared as `mod <stem>;` in `tests/it/main.rs`.
 
 ## Canonical references
 
