@@ -74,7 +74,7 @@ Only fully verified milestones may be declared complete or released. The final r
 Completion requires independent, context-aware external review of each item under `docs/ACCEPTANCE.md`. Do not spawn fresh-context verifier subagents. Roadmap completion requires the entire locked outcome on real data.
 
 1. **Positive and adversarial controls on real data:** Every built invariant has executable positive and adversarial tests/controls (verified against raw live/recorded venue data by exact equality where applicable, zero hollow mocks).
-2. **Single full `xtask gate`:** Zero-warning release Clippy, workspace tests, `aarch64-unknown-none`, crate-graph isolation, Charon+Aeneas parity, `lake build` + `Audit.lean` (`0 sorryAx`, standard axioms only), and live-vs-replay equivalence exit `0` after the final edit.
+2. **Single full `xtask gate`:** Zero-warning release Clippy, workspace tests, `aarch64-unknown-none`, crate-graph isolation, Charon+Aeneas parity, `lake build` + `Audit.lean` (`0 sorryAx`, standard axioms only), and canonical fold/custody/certificate replay verification exit `0` after the final edit.
 3. Report the final commands, exit codes, exact diff summary, measured results and open anomalies. Update roadmap and ledger claims only after verification.
 
 ## Canonical references

@@ -22,7 +22,7 @@ ACCEPTANCE_PATH = REPO_ROOT / "docs" / "ACCEPTANCE.md"
 ROADMAP_PATH = REPO_ROOT / "docs" / "ROADMAP.md"
 LOCK_PATH = REPO_ROOT / "docs" / "roadmap.lock.json"
 
-PINNED_LOCK_SHA256 = "42dafe9da855924eaa417d661ebfca5516e20e1a9070886c780ec4d5f8ca6e42"
+PINNED_LOCK_SHA256 = "350caff7170f8d62385eb043c39cec0f1ef2c5bd45b2fb3a2fde8afca329060f"
 
 TRACK_ITEM_IDS: tuple[str, ...] = (
     "B1",

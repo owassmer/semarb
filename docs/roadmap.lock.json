@@ -1,7 +1,7 @@
 {
   "locked_document": "docs/ACCEPTANCE.md",
-  "frozen_from_commit": "owen-lock-2026-12-16-d065da6f-independent-context-aware-review",
-  "full_document_sha256": "6233609cc9f91e4ac23502bdf7ee9a9a2483c36888d108846e7d7be0e8768aca",
+  "frozen_from_commit": "owen-lock-2026-12-20-async-certificate-replay",
+  "full_document_sha256": "c1fd52a846c8f37d261cc60444ca630f16ade4098971340bfc52f15a1688121b",
   "locked_sections": [
     {
       "id": "HEADER",
@@ -13,13 +13,13 @@
       "id": "META_LAW",
       "section_marker": "## Universal Meta-Law & Standing Invariants",
       "title": "Universal Meta-Law & Standing Invariants (Binding on Every Stage)",
-      "body_sha256": "ef4cb7598f09655846555349af9b3c4d525b91037d8af30f68ed9ba00c5ec57a"
+      "body_sha256": "f1e7124a231ccbf60ec6953cd0fedf8ffcf025a2e94780521e204d92e637521e"
     },
     {
       "id": "FOUNDATION_0A",
-      "section_marker": "## Foundation — Stage 0 & Stage A Standing Outcomes",
-      "title": "Foundation — Stage 0 & Stage A Standing Outcomes",
-      "body_sha256": "1db88cbd1851db5b0f4707903316a53a715ad7c11c9004814de88de44ffe6d6c"
+      "section_marker": "## Foundation \u2014 Stage 0 & Stage A Standing Outcomes",
+      "title": "Foundation \u2014 Stage 0 & Stage A Standing Outcomes",
+      "body_sha256": "d30e71b0d076ef5d56bb3d52e538a40a8496b8a18efe6171a84558b5aef5c047"
     },
     {
       "id": "B1",
@@ -60,7 +60,7 @@
     {
       "id": "D1",
       "section_marker": "### D1.",
-      "title": "D1. Full-Corpus Bidirectional Pull–Push Closure, Exact Provenance & Logarithmic-Time Routing",
+      "title": "D1. Full-Corpus Bidirectional Pull\u2013Push Closure, Exact Provenance & Logarithmic-Time Routing",
       "body_sha256": "95e98e1f91360a9caa948a6d36e839d689792a06f6a05eae235de59826798545"
     },
     {
