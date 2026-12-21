@@ -204,8 +204,10 @@ impl Subject {
         let immediate = action.mode.immediate();
         let basis = match &action.source {
             Source::Own { .. } => Basis::Venue,
-            Source::Counterfactual if immediate => Basis::Displayed,
-            Source::Counterfactual => Basis::TradedThrough,
+            Source::Counterfactual | Source::CounterfactualJoint { .. } if immediate => {
+                Basis::Displayed
+            }
+            Source::Counterfactual | Source::CounterfactualJoint { .. } => Basis::TradedThrough,
         };
         Ok(Self {
             action_id: action.id(),

@@ -108,23 +108,32 @@ impl Store for LimitMode {
 impl Store for Source {
     fn save(&self, out: &mut impl Write) -> io::Result<()> {
         match self {
-            Self::Counterfactual => false.save(out),
+            Self::Counterfactual => 0u8.save(out),
             Self::Own { decision, client } => {
-                true.save(out)?;
+                1u8.save(out)?;
                 decision.save(out)?;
                 client.save(out)
+            }
+            Self::CounterfactualJoint { scope_tag } => {
+                // classified(wire_fact): checkpoint tag 2 for Source::CounterfactualJoint
+                2u8.save(out)?;
+                scope_tag.save(out)
             }
         }
     }
     fn load(input: &mut impl Read) -> io::Result<Self> {
-        Ok(if bool::load(input)? {
-            Self::Own {
+        match u8::load(input)? {
+            0 => Ok(Self::Counterfactual),
+            1 => Ok(Self::Own {
                 decision: Store::load(input)?,
                 client: String::load(input)?,
-            }
-        } else {
-            Self::Counterfactual
-        })
+            }),
+            // classified(wire_fact): checkpoint tag 2 for Source::CounterfactualJoint
+            2 => Ok(Self::CounterfactualJoint {
+                scope_tag: u64::load(input)?,
+            }),
+            _ => Err(malformed()),
+        }
     }
 }
 

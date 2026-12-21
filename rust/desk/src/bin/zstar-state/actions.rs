@@ -60,7 +60,11 @@ impl Experiment {
     fn query(&self, horizon_ns: u64, measure: Measure) -> Query {
         let a = &self.action;
         if matches!(measure, Measure::Bid | Measure::Ask)
-            && matches!(a.source, super::super::observed::Source::Counterfactual)
+            && matches!(
+                a.source,
+                super::super::observed::Source::Counterfactual
+                    | super::super::observed::Source::CounterfactualJoint { .. }
+            )
         {
             return Query {
                 observation: self.observation.clone(),
@@ -71,10 +75,14 @@ impl Experiment {
         }
         let basis = match a.source {
             super::super::observed::Source::Own { .. } => Basis::Venue,
-            super::super::observed::Source::Counterfactual if a.mode.immediate() => {
+            super::super::observed::Source::Counterfactual
+            | super::super::observed::Source::CounterfactualJoint { .. }
+                if a.mode.immediate() =>
+            {
                 Basis::Displayed
             }
-            super::super::observed::Source::Counterfactual => Basis::TradedThrough,
+            super::super::observed::Source::Counterfactual
+            | super::super::observed::Source::CounterfactualJoint { .. } => Basis::TradedThrough,
         };
         Query {
             observation: self.observation.clone(),

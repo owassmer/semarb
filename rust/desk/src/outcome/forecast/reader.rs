@@ -314,6 +314,15 @@ impl Ledger {
         )
     }
 
+    /// Whether `subject` matches at least one authorized `Design` scope (returns `true` in
+    /// shadow mode when no transport designs are configured so all horizons are scored).
+    pub fn allows_subject(&self, subject: &crate::outcome::forecast::Subject) -> bool {
+        match &self.designs {
+            Some((_, list)) => list.iter().any(|d| d.matches_subject(subject)),
+            None => true,
+        }
+    }
+
     fn designs_for(&self, issue: &Issue) -> Option<Vec<Design>> {
         let (_, list) = self.designs.as_ref()?;
         if issue.orders.is_empty() {

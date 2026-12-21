@@ -91,6 +91,10 @@ struct Pending {
     // the issued probabilities with no tensors or reconstructed quotes.
     training: Option<Arc<Observation>>,
     point: Option<Point>,
+    /// Whether resolving, censoring, or retracting this leg emits a `Publication` row for
+    /// `Ledger` / `Calibration` (true for both single-leg `register` with model AND multi-leg
+    /// `enroll_joint_leg` legs).
+    emit_publications: bool,
     /// Empirical 4-cell `(whole, paid)` count-table reference snapshotted at issue for paired
     /// graduation evaluation inside Format-6 example sets.
     table_ref: Option<Reference>,
@@ -146,10 +150,30 @@ impl Panel {
             subject,
             training: None,
             point: Some(Point { p, baseline }),
+            emit_publications: true,
             table_ref: None,
         };
         if self.open.insert(key, q).is_some() {
             return Err("repeated test joint intervention".into());
+        }
+        Ok(())
+    }
+
+    /// Enroll one constituent leg of a live single- or multi-leg (`K >= 1`) `Publication::Issue`
+    /// so its subsequent fill censoring (`Censored`), settlement (`Outcome`), and settlement
+    /// correction (`Retract`) automatically emit matching `Publication` notices into `Ledger` and
+    /// `Calibration`.
+    pub fn enroll_joint_leg(&mut self, subject: Subject) -> Result<(), String> {
+        let key = (subject.action_id, subject.horizon_ns);
+        let q = Pending {
+            subject,
+            training: None,
+            point: None,
+            emit_publications: true,
+            table_ref: None,
+        };
+        if self.open.insert(key, q).is_some() {
+            return Err("repeated joint intervention".into());
         }
         Ok(())
     }
@@ -193,6 +217,18 @@ impl Panel {
     pub fn register(
         &mut self,
         at: AtIssue<'_>,
+        publish: impl FnMut(&Publication) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.register_matching(at, |_| true, publish)
+    }
+
+    /// Register counterfactual or own action horizons, skipping `Issue::predict` on horizons
+    /// rejected by `allow_subject` (used in live serving to avoid running Burn inference on
+    /// horizons not covered by any authorized `Design`).
+    pub fn register_matching(
+        &mut self,
+        at: AtIssue<'_>,
+        mut allow_subject: impl FnMut(&Subject) -> bool,
         mut publish: impl FnMut(&Publication) -> Result<(), String>,
     ) -> Result<(), String> {
         let AtIssue {
@@ -219,6 +255,9 @@ impl Panel {
         for &h in action.horizons.iter() {
             let subject = Subject::of_with_context(action, h, context)?
                 .with_ex_ante_tte(ex_ante_tte_ns);
+            if !training && !allow_subject(&subject) {
+                continue;
+            }
             let reference_probs = table
                 .for_action(action, baseline, h)
                 .filter(|cell| cell.determinations > 0)
@@ -266,10 +305,12 @@ impl Panel {
             } else {
                 None
             };
+            let emit_publications = point.is_some();
             let question = Pending {
                 subject,
                 training: training.then(|| observation.clone()),
                 point,
+                emit_publications,
                 table_ref,
             };
             if self.open.insert((id, h), question).is_some() {
@@ -302,7 +343,7 @@ impl Panel {
                     observed::Basis::Venue { .. } => Basis::Venue,
                 };
                 if label.censored {
-                    if question.point.is_some() {
+                    if question.emit_publications {
                         publish(&Publication::Censored {
                             evidence: label.usable,
                             action: label.action,
@@ -371,6 +412,8 @@ impl Panel {
                             .entry(name)
                             .or_default()
                             .push((label.id, place, index));
+                    }
+                    if q.emit_publications {
                         publish(&Publication::Outcome {
                             evidence: label.usable,
                             action: subject.action_id,
@@ -417,16 +460,24 @@ impl Panel {
                     return Ok(examples);
                 };
                 let mut groups = BTreeSet::new();
+                let mut published_any = false;
                 for row in &applied.rows {
                     let subject = &row.question.subject;
                     if applied.paid[usize::from(!subject.buy)].is_none() {
                         self.scores.unresolved_awards -= 1;
-                    } else if row.question.point.is_some() {
-                        groups.insert(group(subject));
+                    } else {
+                        if row.question.point.is_some() {
+                            groups.insert(group(subject));
+                        }
+                        if row.question.emit_publications {
+                            published_any = true;
+                        }
                     }
                 }
                 if !groups.is_empty() {
                     self.withdraw_scores(notice, groups)?;
+                }
+                if published_any {
                     publish(&Publication::Retract {
                         evidence: label.usable,
                         settlement: *notice,

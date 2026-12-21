@@ -67,6 +67,12 @@ pub type LabelId = [u8; 32];
 #[derive(Clone)]
 pub enum Source {
     Counterfactual,
+    /// Counterfactual leg belonging to a live executable single- or multi-leg (`K >= 1`) joint
+    /// candidate at `cut`, carrying a deterministic per-leg `scope_tag` so its `ActionId` never
+    /// collides with single-leg counterfactual trials issued on the same book and cut.
+    CounterfactualJoint {
+        scope_tag: u64,
+    },
     /// An order the desk wrote to its write-ahead log, named by the client
     /// order id it was written under, with the decision it cites where a
     /// decision produced it. A first-contact order cites none.
@@ -150,6 +156,11 @@ impl Action {
         }
         match &self.source {
             Source::Counterfactual => h.update([0]),
+            Source::CounterfactualJoint { scope_tag } => {
+                // classified(wire_fact): domain tag 3 for CounterfactualJoint in ActionId hash
+                h.update([3]);
+                h.update(scope_tag.to_le_bytes());
+            }
             Source::Own {
                 decision: Some(decision),
                 client,
@@ -1024,6 +1035,26 @@ impl crate::outcome::observation::checkpoint::Store for Boundaries {
     }
 }
 
+struct LaunchFilter {
+    source: Source,
+    best_only: bool,
+    side: Option<Side>,
+    immediate: Option<bool>,
+    post_only: Option<bool>,
+}
+
+impl Default for LaunchFilter {
+    fn default() -> Self {
+        Self {
+            source: Source::Counterfactual,
+            best_only: false,
+            side: None,
+            immediate: None,
+            post_only: None,
+        }
+    }
+}
+
 pub struct Fold {
     horizons: Vec<u64>,
     routes: Routes,
@@ -1168,6 +1199,11 @@ impl Fold {
     /// Freeze only the response horizons consumed by whole-fill pricing.
     pub fn round_trips(&self, next: u64) -> latency::RoundTrips {
         self.routes.before(next)
+    }
+
+    /// Read-only view of measured venue routes (arrival & round-trip latencies).
+    pub fn routes(&self) -> &Routes {
+        &self.routes
     }
 
     /// The measured routes. A timing receipt enters here before the actions
@@ -1923,6 +1959,36 @@ impl Fold {
         request_one_in: u64,
         out: &mut Vec<Emitted>,
     ) -> Result<(), String> {
+        self.launch_with_filter(
+            folded,
+            t,
+            listing_id,
+            book_cut,
+            extent,
+            key,
+            arrival_ns,
+            horizons,
+            request_one_in,
+            LaunchFilter::default(),
+            out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_with_filter(
+        &mut self,
+        folded: &Folded,
+        t: &Transition,
+        listing_id: &Agreement,
+        book_cut: u64,
+        extent: BookExtent,
+        key: &Market,
+        arrival_ns: Option<u64>,
+        horizons: Arc<[u64]>,
+        request_one_in: u64,
+        filter: LaunchFilter,
+        out: &mut Vec<Emitted>,
+    ) -> Result<(), String> {
         let view = &folded.view;
         let now = view.current_utc().ok_or("no as-of clock")?;
         let cached_hit = self
@@ -1974,7 +2040,15 @@ impl Fold {
             if side == Side::Sell && !sell {
                 continue;
             }
+            if filter.side.is_some_and(|want| want != side) {
+                continue;
+            }
             for mode in [LimitMode::IOC, LimitMode::GTC, LimitMode::POST_ONLY] {
+                if filter.immediate.is_some_and(|want| want != mode.immediate())
+                    || filter.post_only.is_some_and(|want| want != mode.post_only)
+                {
+                    continue;
+                }
                 if let Err(reason) = conditions.limit_mode(mode.post_only, mode.immediate()) {
                     *self.refusals.entry(reason.into()).or_default() += 1;
                     continue;
@@ -1999,26 +2073,30 @@ impl Fold {
                 while limit_at(front + 1).as_ref() == Some(&best) {
                     front += 1;
                 }
-                let mut seed = Sha256::new();
-                seed.update(b"observable limit v1");
-                seed.update(t.cut.to_le_bytes());
-                for bytes in [key.0.as_bytes(), &key.1 .0, &key.1 .1] {
-                    field(&mut seed, bytes)
-                }
-                seed.update([
-                    u8::from(side == Side::Buy),
-                    u8::from(mode.immediate()),
-                    u8::from(mode.post_only),
-                ]);
-                let mut draws = Draws {
-                    seed: seed.finalize(),
-                    next: 0,
+                let drawn = if filter.best_only {
+                    None
+                } else {
+                    let mut seed = Sha256::new();
+                    seed.update(b"observable limit v1");
+                    seed.update(t.cut.to_le_bytes());
+                    for bytes in [key.0.as_bytes(), &key.1 .0, &key.1 .1] {
+                        field(&mut seed, bytes)
+                    }
+                    seed.update([
+                        u8::from(side == Side::Buy),
+                        u8::from(mode.immediate()),
+                        u8::from(mode.post_only),
+                    ]);
+                    let mut draws = Draws {
+                        seed: seed.finalize(),
+                        next: 0,
+                    };
+                    // One limit behind the best, where the place drawn ends the
+                    // levels that round to its price.
+                    behind(&mut draws, displayed.len()).filter(|(place, _)| {
+                        *place > front && limit_at(*place) != limit_at(*place + 1)
+                    })
                 };
-                // One limit behind the best, where the place drawn ends the
-                // levels that round to its price.
-                let drawn = behind(&mut draws, displayed.len()).filter(|(place, _)| {
-                    *place > front && limit_at(*place) != limit_at(*place + 1)
-                });
                 let mut available = Q::zero();
                 let mut counted = 0;
                 for (place, interior_one_in) in [Some((front, 1)), drawn].into_iter().flatten() {
@@ -2065,7 +2143,7 @@ impl Fold {
                         quantity: lot.to_q().mul(&range.last),
                         book_seq: book_cut,
                         arrival_ns,
-                        source: Source::Counterfactual,
+                        source: filter.source.clone(),
                         lot: lot.clone(),
                         first_lots: range.first,
                         last_lots: range.last,
@@ -2174,6 +2252,61 @@ impl Fold {
         if self.auto_issue {
             return Err("a request to a panel that issues at every change".into());
         }
+        self.request_inner(
+            folded,
+            t,
+            origin,
+            listing,
+            delays,
+            one_in,
+            LaunchFilter::default(),
+        )
+    }
+
+    /// Issue best-touch counterfactual orders for one leg of a live executable single- or
+    /// multi-leg (`K >= 1`) joint candidate at `t.cut` with a distinct `scope_tag`, ensuring zero
+    /// `ActionId` collisions with single-leg counterfactual trials issued on the same book/cut.
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_joint_leg(
+        &mut self,
+        folded: &Folded,
+        t: &Transition,
+        origin: &str,
+        listing: &Agreement,
+        delays: &[u64],
+        scope_tag: u64,
+        side: Option<Side>,
+        immediate: Option<bool>,
+        post_only: Option<bool>,
+    ) -> Result<Vec<Emitted>, String> {
+        self.request_inner(
+            folded,
+            t,
+            origin,
+            listing,
+            delays,
+            1,
+            LaunchFilter {
+                source: Source::CounterfactualJoint { scope_tag },
+                best_only: true,
+                side,
+                immediate,
+                post_only,
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn request_inner(
+        &mut self,
+        folded: &Folded,
+        t: &Transition,
+        origin: &str,
+        listing: &Agreement,
+        delays: &[u64],
+        one_in: u64,
+        filter: LaunchFilter,
+    ) -> Result<Vec<Emitted>, String> {
         let view = &folded.view;
         if t.cut.checked_add(1) != Some(view.cut_u64()) {
             return Err("future view for market observation".into());
@@ -2261,8 +2394,9 @@ impl Fold {
         w.depth = depth;
         w.stamp = now;
         let (arrival_ns, horizons) = self.delays(origin, t.cut, delays);
-        let result = self.launch_with(
-            folded, t, listing, book_cut, extent, &key, arrival_ns, horizons, one_in, &mut out,
+        let result = self.launch_with_filter(
+            folded, t, listing, book_cut, extent, &key, arrival_ns, horizons, one_in, filter,
+            &mut out,
         );
         if self
             .windows

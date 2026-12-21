@@ -69,6 +69,17 @@ impl Design {
         Ok(())
     }
 
+    /// Whether this design's `(origin, basis, horizon)` scope covers `order`, independent of
+    /// causal wall-clock or model-lineage checks (used to avoid predicting unauthorized horizons).
+    pub fn matches_subject(&self, order: &Subject) -> bool {
+        let horizon_matches = if self.route_rtt {
+            order.basis == Basis::Displayed && order.arrival_ns == Some(order.horizon_ns)
+        } else {
+            self.horizon_ns == order.horizon_ns
+        };
+        self.origin == order.origin && self.basis == order.basis && horizon_matches
+    }
+
     pub fn covers(&self, issue: &Issue, order: &Subject) -> bool {
         let wall_causal = match (issue.wall_ns, self.model.max_maturity_wall_ns) {
             (Some(w), Some(max_w)) => w > max_w,
@@ -76,17 +87,10 @@ impl Design {
                 self.registered_through >= self.model.trained_through
             }
         };
-        let horizon_matches = if self.route_rtt {
-            order.basis == Basis::Displayed && order.arrival_ns == Some(order.horizon_ns)
-        } else {
-            self.horizon_ns == order.horizon_ns
-        };
         self.model == issue.model
             && issue.evidence > self.registered_through
             && wall_causal
-            && self.origin == order.origin
-            && horizon_matches
-            && self.basis == order.basis
+            && self.matches_subject(order)
             && issue.missing_sources.iter().all(|&n| n == 0)
     }
 }

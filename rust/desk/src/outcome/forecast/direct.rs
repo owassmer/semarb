@@ -26,7 +26,10 @@ use std::{
     time::Instant,
 };
 
-use exact::name::{Agreement, Scoped};
+use exact::{
+    name::{Agreement, Scoped},
+    schema::Side,
+};
 use intake::FoldOutcome;
 use latent::world::{
     device, value, Code, Coder, History, Observation, OrderBookSnapshot, OrderContext, Processor,
@@ -51,7 +54,7 @@ use crate::outcome::forecast::{
     joint,
     reader::{Bound, Citation, Ledger, Snapshot},
     sample::{SampleOptions, Sampler},
-    Digest, Disputes, Finals, Model, Publication,
+    Digest, Disputes, Finals, Issue, Model, Publication, Subject,
 };
 
 /// Default append-only durable Z* publication journal filename inside `<tape_dir>`.
@@ -79,8 +82,46 @@ const MAX_UNCODED_PER_STEP: usize = 16;
 const WORKER_CODING_BATCH: usize = 32;
 // classified(measured_machine): maximum in-flight neural probe batches queued before shedding excess live probes (never dropping control events)
 const MAX_INFLIGHT_PROBES: usize = 8;
+// classified(measured_machine): single-leg probe shedding threshold reserving priority slots below MAX_INFLIGHT_PROBES for coupled multi-leg candidates
+const MAX_INFLIGHT_SINGLE_PROBES: usize = 6;
+// classified(measured_machine): cap live-tick book requests per folded transition so snapshot bursts never flood a single step
+const MAX_LIVE_BOOK_REQUESTS_PER_STEP: usize = 4;
+// classified(measured_machine): cap on-demand coupled candidate requests per folded transition
+const MAX_CANDIDATE_REQUESTS_PER_STEP: usize = 4;
+// classified(measured_machine): minimum per-market live-book re-request interval (100 ms) bounding open short-horizon trials
+const LIVE_BOOK_MIN_INTERVAL_NS: u64 = 100_000_000;
+// classified(measured_machine): default unchanged-book candidate refresh interval (5 s) when no design max_age_ns is configured
+const DEFAULT_CANDIDATE_REFRESH_NS: u64 = 5_000_000_000;
+// classified(measured_machine): maximum distinct legs in a single 4^K joint candidate (4^4 = 256 cells)
+const MAX_JOINT_CANDIDATE_LEGS: usize = 4;
 // classified(wire_fact): 8-byte little-endian frame length prefix in zstar_publications.bin
 const FRAME_HEADER_BYTES: usize = 8;
+
+/// One constituent leg of a live executable [`JointCandidate`] requested for on-demand `Z*`
+/// joint pricing.
+#[derive(Clone, PartialEq, Eq)]
+pub struct JointLegCandidate {
+    pub origin: String,
+    pub listing: Agreement,
+    /// Explicit directional side (`Side::Buy` or `Side::Sell`) so multi-leg cross-venue pairs
+    /// (e.g. `(Buy A, Sell B)` vs `(Sell A, Buy B)`) are always priced cleanly with zero bias.
+    pub side: Side,
+    /// Optional immediate (`IOC`) filter (`None` accepts any authorized mode).
+    pub immediate: Option<bool>,
+    /// Optional post-only filter (`None` accepts any authorized mode).
+    pub post_only: Option<bool>,
+}
+
+/// One live executable single- or multi-leg (`K >= 1`) candidate requested for on-demand
+/// `4^K`-cell joint `Z*` pricing (e.g., cross-venue `kalshi <-> polymarket-us` coupled factors
+/// from `DirectSystemOne` or active funded menu legs from `desk::Engine`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct JointCandidate {
+    pub legs: Vec<JointLegCandidate>,
+    /// Optional explicit execution horizon (ns). When `None`, uses each leg's authorized horizon
+    /// (`route_rtt` for `Displayed` / shortest authorized fixed horizon for `TradedThrough`).
+    pub horizon_ns: Option<u64>,
+}
 
 /// Declarative `SeriesDescriptor` table populated directly from `intake::series_meanings()`
 /// (`codec::message::SeriesMeaning`), keeping `rust/latent` strictly free of `codec`/`intake` edges.
@@ -178,6 +219,8 @@ pub struct DirectZStarReport {
     pub predictions: u64,
     pub publications: u64,
     pub replayed_publications: u64,
+    pub live_book_requests: u64,
+    pub candidate_requests: u64,
     pub dropped_probes: u64,
     pub evicted_tracks: u64,
     pub joint_orders: joint::Scores,
@@ -301,6 +344,41 @@ fn record_prints(history: &mut History, transition: &Transition) -> Result<(), S
     Ok(())
 }
 
+fn build_order_context(
+    folded: &Folded,
+    history: &History,
+    action: &Action,
+    listing: &Agreement,
+) -> OrderContext {
+    let (bids, asks, is_full) = if let Some(b) = folded
+        .market
+        .book(&action.origin, listing)
+        .filter(|b| b.cut == action.book_seq)
+    {
+        (Some(&b.bids), Some(&b.asks), true)
+    } else if let Some(top) = folded
+        .market
+        .top(&action.origin, listing)
+        .filter(|top| top.cut == action.book_seq)
+    {
+        (Some(&top.bids), Some(&top.asks), false)
+    } else {
+        (None, None, false)
+    };
+    OrderContext::from_book(
+        action.side,
+        &action.limit,
+        &action.quantity,
+        &OrderBookSnapshot {
+            bids,
+            asks,
+            is_full,
+            tick_step: history.tick_step_f64(listing),
+            recent_flow_rate: history.recent_flow_rate(listing),
+        },
+    )
+}
+
 struct PreparedAction {
     action: Arc<Action>,
     baseline: Arc<Baseline>,
@@ -308,6 +386,12 @@ struct PreparedAction {
     context: Option<OrderContext>,
     ex_ante_tte_ns: Option<u64>,
     chain: Digest,
+}
+
+struct PreparedJointIssue {
+    chain: Digest,
+    observations: Vec<Arc<Observation>>,
+    subjects: Vec<Subject>,
 }
 
 struct ZStarWork {
@@ -319,6 +403,7 @@ struct ZStarWork {
     is_probe: bool,
     uncoded: Vec<(usize, u64, Vec<Text>)>,
     actions: Vec<PreparedAction>,
+    joint_issues: Vec<PreparedJointIssue>,
     labels: Vec<Label>,
     invalidations: Vec<Publication>,
     frontend_stats: FrontendStats,
@@ -331,6 +416,8 @@ struct FrontendStats {
     last_seq: Option<u64>,
     observations: u64,
     incomplete_sources: u64,
+    live_book_requests: u64,
+    candidate_requests: u64,
     dropped_probes: u64,
     evicted_tracks: u64,
     model_invalidated_at: Option<u64>,
@@ -341,12 +428,26 @@ struct CodedBatch {
     elapsed_ns: u128,
 }
 
+type CandidateKey = (
+    Vec<(String, Key, bool, Option<bool>, Option<bool>)>,
+    Option<u64>,
+);
+
 /// Fast, strictly microsecond-bounded frontend running directly on ONE canonical [`view::Folded`].
 /// Performs zero DeBERTa forward passes, zero Burn inference, and zero disk fsyncs when
 /// `allow_sync_coding == false`.
 struct Frontend {
     model: Model,
     same_tape: bool,
+    designs: Vec<Design>,
+    designed_origins: BTreeSet<String>,
+    origin_live_delays: BTreeMap<String, Vec<u64>>,
+    fallback_horizons: Vec<u64>,
+    last_live_request_ns: BTreeMap<(String, Key), u64>,
+    last_candidate_books: BTreeMap<CandidateKey, (Vec<u64>, u64)>,
+    candidate_refresh_ns: u64,
+    joint_scope_nonce: u64,
+    last_step_serving: bool,
     replayed_cuts: BTreeSet<u64>,
     max_replayed_cut: Option<u64>,
     history: History,
@@ -365,6 +466,23 @@ struct Frontend {
 }
 
 impl Frontend {
+    fn allows_subject(&self, subject: &Subject) -> bool {
+        if self.designs.is_empty() {
+            return true;
+        }
+        self.designs.iter().any(|d| d.matches_subject(subject))
+    }
+
+    fn delays_for_origin(&self, origin: &str) -> Vec<u64> {
+        if let Some(delays) = self.origin_live_delays.get(origin) {
+            return delays.clone();
+        }
+        match self.fallback_horizons.first().copied() {
+            Some(first) => vec![first],
+            None => Vec::new(),
+        }
+    }
+
     fn observe_listing(
         &mut self,
         folded: &Folded,
@@ -488,33 +606,7 @@ impl Frontend {
                     {
                         return Err("action baseline changed".into());
                     }
-                    let (bids, asks, is_full) = if let Some(b) = folded
-                        .market
-                        .book(&action.origin, &listing)
-                        .filter(|b| b.cut == action.book_seq)
-                    {
-                        (Some(&b.bids), Some(&b.asks), true)
-                    } else if let Some(top) = folded
-                        .market
-                        .top(&action.origin, &listing)
-                        .filter(|top| top.cut == action.book_seq)
-                    {
-                        (Some(&top.bids), Some(&top.asks), false)
-                    } else {
-                        (None, None, false)
-                    };
-                    let order_ctx = OrderContext::from_book(
-                        action.side,
-                        &action.limit,
-                        &action.quantity,
-                        &OrderBookSnapshot {
-                            bids,
-                            asks,
-                            is_full,
-                            tick_step: self.history.tick_step_f64(&listing),
-                            recent_flow_rate: self.history.recent_flow_rate(&listing),
-                        },
-                    );
+                    let order_ctx = build_order_context(folded, &self.history, &action, &listing);
                     let ex_ante_tte_ns = self.history.ex_ante_tte_ns(&listing, t.stamp.wall_ns);
                     actions_out.push(PreparedAction {
                         action,
@@ -559,6 +651,8 @@ impl Frontend {
         let began_run = matches!(env.record, Record::Began { .. });
         if matches!(env.record, Record::Began { .. } | Record::Stopped { .. }) {
             self.history.reset(cut)?;
+            self.last_live_request_ns.clear();
+            self.last_candidate_books.clear();
             let interrupted = self.panel.interrupt(cut);
             if !interrupted.is_empty() {
                 self.collect_items(
@@ -621,6 +715,8 @@ impl Frontend {
         let active_serving =
             serving && prospective && past_journal && self.stats.model_invalidated_at.is_none();
 
+        self.last_step_serving = active_serving;
+
         self.panel.routes_mut().observe_record(&env.record, step)?;
         let stepped = self.panel.step(folded, t)?;
         self.collect_items(
@@ -644,6 +740,83 @@ impl Frontend {
                     sampler.observe_books(t);
                 }
             } else {
+                let mut requested_this_cut: BTreeSet<(String, Key)> = BTreeSet::new();
+                // 1. Live designed-origin book prioritization: actively ticking books on
+                // authorized venues receive immediate short-horizon Z* pricing so `active_bounds`
+                // stays fresh at `b.cut == bound.book` instead of waiting on random `Sampler`
+                // draws across 87k mostly quiet listings.
+                if !self.designed_origins.is_empty() {
+                    let mut live_requested = 0usize;
+                    let mut resolver = folded.view.listing_resolver();
+                    for ev in t.events() {
+                        if live_requested >= MAX_LIVE_BOOK_REQUESTS_PER_STEP {
+                            break;
+                        }
+                        let (Event::BookSnapshot {
+                            origin, listing, ..
+                        }
+                        | Event::BookUpdates {
+                            origin, listing, ..
+                        }) = ev
+                        else {
+                            continue;
+                        };
+                        if !self.designed_origins.contains(origin) {
+                            continue;
+                        }
+                        let mkey = (origin.clone(), scoped_key(listing.id()));
+                        if requested_this_cut.contains(&mkey) {
+                            continue;
+                        }
+                        if self.last_live_request_ns.get(&mkey).is_some_and(|&prev| {
+                            t.stamp
+                                .monotonic_ns
+                                .checked_sub(prev)
+                                .is_some_and(|dt| dt < LIVE_BOOK_MIN_INTERVAL_NS)
+                        }) {
+                            continue;
+                        }
+                        if self
+                            .panel
+                            .labelable_with(folded, &mut resolver, origin, listing)
+                            .is_err()
+                        {
+                            continue;
+                        }
+                        let delays = self.delays_for_origin(origin);
+                        if delays.is_empty() {
+                            continue;
+                        }
+                        match self.panel.request(folded, t, origin, listing, &delays, 1) {
+                            Ok(rows) => {
+                                requested_this_cut.insert(mkey.clone());
+                                self.last_live_request_ns.insert(mkey, t.stamp.monotonic_ns);
+                                live_requested += 1;
+                                self.stats.live_book_requests += 1;
+                                self.collect_items(
+                                    folded,
+                                    rows,
+                                    t,
+                                    chain,
+                                    active_serving,
+                                    allow_sync_coding,
+                                    shed_live_probes,
+                                    &mut actions,
+                                    &mut labels,
+                                )?;
+                            }
+                            Err(reason) => {
+                                *self
+                                    .support_errors
+                                    .entry(format!("{origin}: {reason}"))
+                                    .or_default() += 1;
+                            }
+                        }
+                    }
+                }
+                // 2. Stratified background Sampler coverage across longer horizons (60s / 1h),
+                // skipping any `(origin, listing)` already requested on this exact cut so
+                // `(action_id, horizon_ns)` never collides.
                 let draws = {
                     let sampler = self.sampler.as_mut().ok_or("missing sampler")?;
                     let panel = &mut self.panel;
@@ -653,6 +826,10 @@ impl Frontend {
                     })?
                 };
                 for draw in draws {
+                    let mkey = (draw.origin.clone(), scoped_key(draw.listing.id()));
+                    if requested_this_cut.contains(&mkey) {
+                        continue;
+                    }
                     let issued = self.panel.request(
                         folded,
                         t,
@@ -662,17 +839,20 @@ impl Frontend {
                         draw.one_in,
                     );
                     match issued {
-                        Ok(rows) => self.collect_items(
-                            folded,
-                            rows,
-                            t,
-                            chain,
-                            active_serving,
-                            allow_sync_coding,
-                            shed_live_probes,
-                            &mut actions,
-                            &mut labels,
-                        )?,
+                        Ok(rows) => {
+                            requested_this_cut.insert(mkey);
+                            self.collect_items(
+                                folded,
+                                rows,
+                                t,
+                                chain,
+                                active_serving,
+                                allow_sync_coding,
+                                shed_live_probes,
+                                &mut actions,
+                                &mut labels,
+                            )?;
+                        }
                         Err(reason) => {
                             *self
                                 .support_errors
@@ -709,10 +889,303 @@ impl Frontend {
             is_probe,
             uncoded,
             actions,
+            joint_issues: Vec::new(),
             labels,
             invalidations,
             frontend_stats: self.stats,
         })
+    }
+
+    fn prepare_live_candidates(
+        &mut self,
+        folded: &Folded,
+        candidates: &[JointCandidate],
+        t: &Transition,
+        chain: Digest,
+        allow_sync_coding: bool,
+        shed_live_probes: bool,
+    ) -> Result<Option<ZStarWork>, String> {
+        if candidates.is_empty() || !self.last_step_serving {
+            return Ok(None);
+        }
+        if shed_live_probes {
+            self.stats.dropped_probes += 1;
+            return Ok(None);
+        }
+        let next_cut = folded.view.cut_u64();
+        if t.cut.checked_add(1) != Some(next_cut) {
+            return Err("candidate request transition does not match folded cut".into());
+        }
+
+        let mut joint_issues: Vec<PreparedJointIssue> = Vec::new();
+        let mut extra_labels: Vec<Label> = Vec::new();
+        let mut dispatched_candidates = 0usize;
+
+        for candidate in candidates {
+            if dispatched_candidates >= MAX_CANDIDATE_REQUESTS_PER_STEP {
+                break;
+            }
+            if candidate.legs.is_empty() || candidate.legs.len() > MAX_JOINT_CANDIDATE_LEGS {
+                continue;
+            }
+            // Pre-check every leg (authorized origin, non-exchange, labelable standing book, and
+            // current book_cut) BEFORE opening any trial so a missing/unauthorized leg 1 never
+            // opens an orphaned trial on leg 0, and unchanged books never thrash re-pricing.
+            let mut all_ready = true;
+            let mut leg_book_cuts = Vec::with_capacity(candidate.legs.len());
+            let mut ckey_legs = Vec::with_capacity(candidate.legs.len());
+            {
+                let mut resolver = folded.view.listing_resolver();
+                for leg in &candidate.legs {
+                    if !self.designs.is_empty() && !self.designed_origins.contains(&leg.origin) {
+                        all_ready = false;
+                        break;
+                    }
+                    let key = scoped_key(leg.listing.id());
+                    if self.exchanges.contains(&key)
+                        || self
+                            .panel
+                            .labelable_with(folded, &mut resolver, &leg.origin, &leg.listing)
+                            .is_err()
+                    {
+                        all_ready = false;
+                        break;
+                    }
+                    let book_cut = match folded.market.book(&leg.origin, &leg.listing) {
+                        Some(b) => Some(b.cut),
+                        None => folded
+                            .market
+                            .top(&leg.origin, &leg.listing)
+                            .map(|top| top.cut),
+                    };
+                    let Some(book_cut) = book_cut else {
+                        all_ready = false;
+                        break;
+                    };
+                    leg_book_cuts.push(book_cut);
+                    ckey_legs.push((
+                        leg.origin.clone(),
+                        key,
+                        leg.side == Side::Buy,
+                        leg.immediate,
+                        leg.post_only,
+                    ));
+                }
+            }
+            if !all_ready {
+                continue;
+            }
+            let ckey: CandidateKey = (ckey_legs, candidate.horizon_ns);
+            if self
+                .last_candidate_books
+                .get(&ckey)
+                .is_some_and(|(prev_cuts, prev_ns)| {
+                    *prev_cuts == leg_book_cuts
+                        && t.stamp
+                            .monotonic_ns
+                            .checked_sub(*prev_ns)
+                            .is_some_and(|dt| dt < self.candidate_refresh_ns)
+                })
+            {
+                continue;
+            }
+
+            let before_issues = joint_issues.len();
+            if candidate.legs.len() == 1 {
+                let leg = &candidate.legs[0];
+                let delays = match candidate.horizon_ns {
+                    Some(h) if h > 0 => vec![h],
+                    Some(_) => continue,
+                    None => self.delays_for_origin(&leg.origin),
+                };
+                if delays.is_empty() {
+                    continue;
+                }
+                self.joint_scope_nonce = self
+                    .joint_scope_nonce
+                    .checked_add(1)
+                    .ok_or("joint scope nonce overflow")?;
+                let scope_tag = self.joint_scope_nonce;
+                let Ok(rows) = self.panel.request_joint_leg(
+                    folded,
+                    t,
+                    &leg.origin,
+                    &leg.listing,
+                    &delays,
+                    scope_tag,
+                    Some(leg.side),
+                    leg.immediate,
+                    leg.post_only,
+                ) else {
+                    continue;
+                };
+                for item in rows {
+                    match item {
+                        Emitted::Label(label) => extra_labels.push(*label),
+                        Emitted::Action(action, _baseline) => {
+                            let obs = self.observe_listing(
+                                folded,
+                                t.stamp,
+                                &action.origin,
+                                &leg.listing,
+                                Some(action.book_seq),
+                                allow_sync_coding,
+                            )?;
+                            if obs.payout_limit.is_none() && obs.settlement_scale.is_none() {
+                                continue;
+                            }
+                            let ctx =
+                                build_order_context(folded, &self.history, &action, &leg.listing);
+                            let tte = self.history.ex_ante_tte_ns(&leg.listing, t.stamp.wall_ns);
+                            for &h in action.horizons.iter() {
+                                if candidate.horizon_ns.is_some_and(|want| want != h) {
+                                    continue;
+                                }
+                                let subject = Subject::of_with_context(&action, h, Some(ctx))?
+                                    .with_ex_ante_tte(tte);
+                                if !self.allows_subject(&subject) {
+                                    continue;
+                                }
+                                joint_issues.push(PreparedJointIssue {
+                                    chain,
+                                    observations: vec![Arc::clone(&obs)],
+                                    subjects: vec![subject],
+                                });
+                            }
+                        }
+                    }
+                }
+            } else {
+                let mut observations: Vec<Arc<Observation>> =
+                    Vec::with_capacity(candidate.legs.len());
+                let mut subjects: Vec<Subject> = Vec::with_capacity(candidate.legs.len());
+                let mut complete = true;
+                for leg in &candidate.legs {
+                    let delays = match candidate.horizon_ns {
+                        Some(h) if h > 0 => vec![h],
+                        Some(_) => {
+                            complete = false;
+                            break;
+                        }
+                        None => self.delays_for_origin(&leg.origin),
+                    };
+                    if delays.is_empty() {
+                        complete = false;
+                        break;
+                    }
+                    self.joint_scope_nonce = self
+                        .joint_scope_nonce
+                        .checked_add(1)
+                        .ok_or("joint scope nonce overflow")?;
+                    let scope_tag = self.joint_scope_nonce;
+                    let Ok(rows) = self.panel.request_joint_leg(
+                        folded,
+                        t,
+                        &leg.origin,
+                        &leg.listing,
+                        &delays,
+                        scope_tag,
+                        Some(leg.side),
+                        leg.immediate,
+                        leg.post_only,
+                    ) else {
+                        complete = false;
+                        break;
+                    };
+                    let mut chosen: Option<(Arc<Observation>, Subject, bool)> = None;
+                    for item in rows {
+                        match item {
+                            Emitted::Label(label) => extra_labels.push(*label),
+                            Emitted::Action(action, _baseline) => {
+                                let obs = self.observe_listing(
+                                    folded,
+                                    t.stamp,
+                                    &action.origin,
+                                    &leg.listing,
+                                    Some(action.book_seq),
+                                    allow_sync_coding,
+                                )?;
+                                if obs.payout_limit.is_none() && obs.settlement_scale.is_none() {
+                                    continue;
+                                }
+                                let ctx = build_order_context(
+                                    folded,
+                                    &self.history,
+                                    &action,
+                                    &leg.listing,
+                                );
+                                let tte =
+                                    self.history.ex_ante_tte_ns(&leg.listing, t.stamp.wall_ns);
+                                for &h in action.horizons.iter() {
+                                    if candidate.horizon_ns.is_some_and(|want| want != h) {
+                                        continue;
+                                    }
+                                    let subject =
+                                        Subject::of_with_context(&action, h, Some(ctx))?
+                                            .with_ex_ante_tte(tte);
+                                    if !self.allows_subject(&subject) {
+                                        continue;
+                                    }
+                                    let is_immediate = subject.immediate;
+                                    let replace = match &chosen {
+                                        None => true,
+                                        Some((_, _, prev_imm)) => !*prev_imm && is_immediate,
+                                    };
+                                    if replace {
+                                        chosen = Some((Arc::clone(&obs), subject, is_immediate));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let Some((obs, subject, _)) = chosen else {
+                        complete = false;
+                        break;
+                    };
+                    observations.push(obs);
+                    subjects.push(subject);
+                }
+                if complete && subjects.len() == candidate.legs.len() {
+                    joint_issues.push(PreparedJointIssue {
+                        chain,
+                        observations,
+                        subjects,
+                    });
+                }
+            }
+            if joint_issues.len() > before_issues {
+                self.last_candidate_books
+                    .insert(ckey, (leg_book_cuts, t.stamp.monotonic_ns));
+                dispatched_candidates += 1;
+            }
+        }
+
+        let uncoded = if !allow_sync_coding && self.history.uncoded_len() > 0 {
+            self.history
+                .drain_uncoded(&folded.view, &self.processor, MAX_UNCODED_PER_STEP)?
+        } else {
+            Vec::new()
+        };
+        if joint_issues.is_empty() && extra_labels.is_empty() && uncoded.is_empty() {
+            return Ok(None);
+        }
+        let requested = u64::try_from(joint_issues.len()).map_err(|_| "candidate count")?;
+        self.stats.candidate_requests += requested;
+        let is_probe = !joint_issues.is_empty() || !uncoded.is_empty();
+        Ok(Some(ZStarWork {
+            cut: t.cut,
+            next_cut,
+            chain,
+            serving: true,
+            began_run: false,
+            is_probe,
+            uncoded,
+            actions: Vec::new(),
+            joint_issues,
+            labels: extra_labels,
+            invalidations: Vec::new(),
+            frontend_stats: self.stats,
+        }))
     }
 }
 
@@ -762,6 +1235,8 @@ impl WorkerState {
         self.report.last_seq = work.frontend_stats.last_seq;
         self.report.observations = work.frontend_stats.observations;
         self.report.incomplete_sources = work.frontend_stats.incomplete_sources;
+        self.report.live_book_requests = work.frontend_stats.live_book_requests;
+        self.report.candidate_requests = work.frontend_stats.candidate_requests;
         self.report.dropped_probes = work.frontend_stats.dropped_probes;
         self.report.evicted_tracks = work.frontend_stats.evicted_tracks;
         self.report.model_invalidated_at = work.frontend_stats.model_invalidated_at;
@@ -807,7 +1282,8 @@ impl WorkerState {
                 continue;
             };
             let report = &mut self.report;
-            self.joint.register(
+            let ledger = &self.ledger;
+            self.joint.register_matching(
                 joint::AtIssue {
                     action: &action,
                     observation: &observation,
@@ -819,6 +1295,7 @@ impl WorkerState {
                     context: prepared.context,
                     ex_ante_tte_ns: prepared.ex_ante_tte_ns,
                 },
+                |subject| ledger.allows_subject(subject),
                 |row| {
                     report.publications += 1;
                     report.predictions += u64::from(matches!(row, Publication::Issue(_)));
@@ -826,6 +1303,32 @@ impl WorkerState {
                     Ok(())
                 },
             )?;
+        }
+
+        for prepared in work.joint_issues {
+            if !past_journal || !work.serving {
+                continue;
+            }
+            if !prepared
+                .subjects
+                .iter()
+                .all(|subject| self.ledger.allows_subject(subject))
+            {
+                continue;
+            }
+            let issue = Issue::predict(
+                &self.trainer,
+                &self.model,
+                prepared.chain,
+                &prepared.observations,
+                prepared.subjects.clone(),
+            )?;
+            for subject in prepared.subjects {
+                self.joint.enroll_joint_leg(subject)?;
+            }
+            self.report.publications += 1;
+            self.report.predictions += 1;
+            emitted.push(Publication::Issue(issue));
         }
 
         for label in work.labels {
@@ -982,6 +1485,34 @@ fn build_components(
     }
     .with_bodies(Some(bodies));
 
+    let designs_for_frontend = cfg.designs.clone();
+    let mut designed_origins = BTreeSet::new();
+    let mut origin_fixed: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    for d in &designs_for_frontend {
+        designed_origins.insert(d.origin.clone());
+        if !d.route_rtt && d.horizon_ns > 0 {
+            origin_fixed
+                .entry(d.origin.clone())
+                .or_default()
+                .push(d.horizon_ns);
+        }
+    }
+    let fallback_horizons = cfg.horizons_ns.clone();
+    let mut origin_live_delays: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    for origin in &designed_origins {
+        if let Some(hs) = origin_fixed.get_mut(origin) {
+            hs.sort_unstable();
+            hs.dedup();
+            if let Some(&first) = hs.first() {
+                origin_live_delays.insert(origin.clone(), vec![first]);
+                continue;
+            }
+        }
+        if let Some(&first) = fallback_horizons.first() {
+            origin_live_delays.insert(origin.clone(), vec![first]);
+        }
+    }
+
     let mut ledger = Ledger::in_memory(cfg.tape_id);
     if !cfg.designs.is_empty() {
         ledger.authorize_designs(&blobs, cfg.designs)?;
@@ -1021,9 +1552,25 @@ fn build_components(
 
     let replayed_cuts: BTreeSet<u64> = replayed_by_cut.keys().copied().collect();
 
+    // classified(wire_fact): refresh unchanged candidate bounds at half the minimum design max_age_ns
+    const REFRESH_DIVISOR: u64 = 2;
+    let candidate_refresh_ns = match designs_for_frontend.iter().map(|d| d.max_age_ns).min() {
+        Some(min_age) => (min_age / REFRESH_DIVISOR).max(1),
+        None => DEFAULT_CANDIDATE_REFRESH_NS,
+    };
+
     let frontend = Frontend {
         model: model.clone(),
         same_tape,
+        designs: designs_for_frontend,
+        designed_origins,
+        origin_live_delays,
+        fallback_horizons,
+        last_live_request_ns: BTreeMap::new(),
+        last_candidate_books: BTreeMap::new(),
+        candidate_refresh_ns,
+        joint_scope_nonce: 0,
+        last_step_serving: false,
         replayed_cuts,
         max_replayed_cut,
         history,
@@ -1082,6 +1629,27 @@ impl DirectZStar {
         let work = self
             .frontend
             .prepare_step(env, folded, step, chain, serving, true, false)?;
+        let (_, emitted) = self.worker.process(work)?;
+        self.worker.report.support_errors = self.frontend.support_errors.clone();
+        Ok(emitted)
+    }
+
+    /// Request on-demand single- or multi-leg (`K >= 1`) `4^K`-cell joint `Z*` pricing for live
+    /// executable candidates (e.g. cross-venue `DirectSystemOne` coupled factors) synchronously
+    /// at the current folded transition.
+    pub fn request_live_candidates(
+        &mut self,
+        folded: &Folded,
+        candidates: &[JointCandidate],
+        transition: &Transition,
+        chain: Digest,
+    ) -> Result<Vec<Publication>, String> {
+        let Some(work) = self
+            .frontend
+            .prepare_live_candidates(folded, candidates, transition, chain, true, false)?
+        else {
+            return Ok(Vec::new());
+        };
         let (_, emitted) = self.worker.process(work)?;
         self.worker.report.support_errors = self.frontend.support_errors.clone();
         Ok(emitted)
@@ -1290,7 +1858,7 @@ impl AsyncDirectZStar {
         }
 
         let shed_live_probes =
-            self.inflight_probes.load(Ordering::Acquire) >= MAX_INFLIGHT_PROBES;
+            self.inflight_probes.load(Ordering::Acquire) >= MAX_INFLIGHT_SINGLE_PROBES;
         let work = self.frontend.prepare_step(
             env,
             folded,
@@ -1332,6 +1900,51 @@ impl AsyncDirectZStar {
                 .map_err(|_| "one-view-zstar worker exited".to_owned())?;
         }
         Ok(())
+    }
+
+    /// Request on-demand single- or multi-leg (`K >= 1`) `4^K`-cell joint `Z*` pricing for live
+    /// executable candidates non-blocking on `"one-view"`, offloading neural inference,
+    /// `Calibration` enrollment, and durable journal sync onto `"one-view-zstar"`.
+    pub fn request_live_candidates(
+        &mut self,
+        folded: &Folded,
+        candidates: &[JointCandidate],
+        transition: &Transition,
+        chain: Digest,
+    ) -> Result<usize, String> {
+        if let Some(err) = self
+            .published
+            .lock()
+            .expect("zstar published poisoned")
+            .error
+            .clone()
+        {
+            return Err(format!("one-view-zstar worker: {err}"));
+        }
+        let shed_live_probes =
+            self.inflight_probes.load(Ordering::Acquire) >= MAX_INFLIGHT_PROBES;
+        let Some(work) = self.frontend.prepare_live_candidates(
+            folded,
+            candidates,
+            transition,
+            chain,
+            false,
+            shed_live_probes,
+        )?
+        else {
+            return Ok(0);
+        };
+        let queued = work.joint_issues.len();
+        if work.is_probe {
+            self.inflight_probes.fetch_add(1, Ordering::AcqRel);
+        }
+        let tx = self
+            .work_tx
+            .as_ref()
+            .ok_or("one-view-zstar channel closed")?;
+        tx.send(WorkerMsg::Step(Box::new(work)))
+            .map_err(|_| "one-view-zstar worker exited".to_owned())?;
+        Ok(queued)
     }
 
     /// Wait until all queued work has been processed and persisted on `"one-view-zstar"`.
@@ -1403,6 +2016,8 @@ impl AsyncDirectZStar {
             .clone();
         rep.support_errors = self.frontend.support_errors.clone();
         rep.steps = self.frontend.stats.steps;
+        rep.live_book_requests = self.frontend.stats.live_book_requests;
+        rep.candidate_requests = self.frontend.stats.candidate_requests;
         rep.dropped_probes = self.frontend.stats.dropped_probes;
         rep.evicted_tracks = self.frontend.stats.evicted_tracks;
         rep
@@ -1630,6 +2245,293 @@ mod tests {
         // Verify read-only replay sees all 403 complete records cleanly (no torn bytes left).
         let (ro_rows, _) = read_publication_journal(&journal_path, false)?;
         assert_eq!(ro_rows.len(), 403);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_leg_joint_panel_propagates_outcome_censored_and_retract_and_filters_authorized_horizons()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "semarb-zstar-multileg-panel-{}-{}",
+            std::process::id(),
+            tape::clock::now().monotonic_ns
+        ));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let blobs = BlobStore::for_tape_dir(&dir);
+        let tape_id = tape::blob::sha256_bytes(b"multileg-panel-tape");
+        let chain = tape::blob::sha256_bytes(b"multileg-panel-chain");
+        let evidence_sha256 = blobs
+            .put(b"h4-multileg-panel-evidence")
+            .map_err(|e| e.to_string())?;
+        let model = Model {
+            tape: tape_id,
+            trained_through: 0,
+            weights_sha256: tape::blob::sha256_bytes(b"grad_v6bal_ep1_33e8ee29c"),
+            prior_sha256: None,
+            max_maturity_wall_ns: None,
+        };
+        let d_kalshi_rtt = Design {
+            model: model.clone(),
+            registered_through: 0,
+            evidence_sha256,
+            origin: "kalshi".into(),
+            account: None,
+            basis: Basis::Displayed,
+            horizon_ns: 0,
+            route_rtt: true,
+            max_age_ns: 60_000_000_000,
+            drift: "1/100".into(),
+            risk_rank: 0,
+        };
+        let d_pmus_1s = Design {
+            model: model.clone(),
+            registered_through: 0,
+            evidence_sha256,
+            origin: "polymarket-us".into(),
+            account: None,
+            basis: Basis::TradedThrough,
+            horizon_ns: 1_000_000_000,
+            route_rtt: false,
+            max_age_ns: 60_000_000_000,
+            drift: "1/100".into(),
+            risk_rank: 1,
+        };
+        let mut ledger = Ledger::in_memory(tape_id);
+        ledger.authorize_designs(&blobs, vec![d_kalshi_rtt, d_pmus_1s])?;
+
+        let kalshi_rtt_subj = Subject {
+            action_id: tape::blob::sha256_bytes(b"leg-kalshi-rtt"),
+            origin: "kalshi".into(),
+            listing: (b"kalshi market".to_vec(), b"KXBTC-A".to_vec()),
+            book: 1,
+            buy: true,
+            immediate: true,
+            post_only: false,
+            limit: "1/2".into(),
+            quantity: "10".into(),
+            arrival_ns: Some(15_000_000),
+            horizon_ns: 15_000_000,
+            basis: Basis::Displayed,
+            one_in: 1,
+            context: None,
+            ex_ante_tte_ns: Some(300_000_000_000),
+        };
+        let mut kalshi_1s_uncovered = kalshi_rtt_subj.clone();
+        kalshi_1s_uncovered.horizon_ns = 1_000_000_000;
+        let pmus_1s_subj = Subject {
+            action_id: tape::blob::sha256_bytes(b"leg-pmus-1s"),
+            origin: "polymarket-us".into(),
+            listing: (b"pmus market".to_vec(), b"PMUS-BTC-A".to_vec()),
+            book: 1,
+            buy: false,
+            immediate: false,
+            post_only: true,
+            limit: "1/2".into(),
+            quantity: "10".into(),
+            arrival_ns: Some(18_000_000),
+            horizon_ns: 1_000_000_000,
+            basis: Basis::TradedThrough,
+            one_in: 1,
+            context: None,
+            ex_ante_tte_ns: Some(300_000_000_000),
+        };
+        let mut pmus_rtt_uncovered = pmus_1s_subj.clone();
+        pmus_rtt_uncovered.horizon_ns = 18_000_000;
+
+        // Authorized-horizon filtering skips uncovered `(Displayed, 1s)` & `(TradedThrough, rtt)`
+        // while allowing `(Displayed, route_rtt)` & `(TradedThrough, 1s)`.
+        assert!(ledger.allows_subject(&kalshi_rtt_subj));
+        assert!(!ledger.allows_subject(&kalshi_1s_uncovered));
+        assert!(ledger.allows_subject(&pmus_1s_subj));
+        assert!(!ledger.allows_subject(&pmus_rtt_uncovered));
+
+        // Issue a 2-leg cross-venue `Publication::Issue` and enroll BOTH legs in `joint::Panel`.
+        let mut cells = Vec::new();
+        for a in CELLS {
+            for b in CELLS {
+                cells.push((vec![a, b], "1/16".into()));
+            }
+        }
+        let issue = Publication::Issue(Issue {
+            monotonic_ns: 10,
+            wall_ns: None,
+            evidence: 10,
+            chain,
+            model: model.clone(),
+            orders: vec![kalshi_rtt_subj.clone(), pmus_1s_subj.clone()],
+            cells,
+            lineage: vec![vec![chain], vec![chain]],
+            missing_sources: vec![0, 0],
+            epistemic: None,
+        });
+        ledger.apply_direct(11, vec![issue])?;
+
+        let mut panel = joint::Panel::default();
+        panel.enroll_joint_leg(kalshi_rtt_subj.clone())?;
+        panel.enroll_joint_leg(pmus_1s_subj.clone())?;
+
+        // Fill both legs, settle both legs -> `joint::Panel` MUST emit BOTH `Publication::Outcome`s
+        // even though `point == None`, and `Ledger` MUST accept them cleanly.
+        let mut emitted = Vec::new();
+        let fill_k = Label {
+            id: tape::blob::sha256_bytes(b"fill-k"),
+            action: kalshi_rtt_subj.action_id,
+            usable: 12,
+            horizon_ns: kalshi_rtt_subj.horizon_ns,
+            observed_through: 12,
+            censored: false,
+            censor_cause: observed::CensorCause::None,
+            elapsed_ns: Some(kalshi_rtt_subj.horizon_ns),
+            change: false,
+            kind: observed::Kind::Fill {
+                filled: Q::from_u64(10),
+                basis: observed::Basis::Displayed { book_seq: 12 },
+                cash: None,
+            },
+        };
+        let fill_p = Label {
+            id: tape::blob::sha256_bytes(b"fill-p"),
+            action: pmus_1s_subj.action_id,
+            usable: 13,
+            horizon_ns: pmus_1s_subj.horizon_ns,
+            observed_through: 13,
+            censored: false,
+            censor_cause: observed::CensorCause::None,
+            elapsed_ns: Some(pmus_1s_subj.horizon_ns),
+            change: false,
+            kind: observed::Kind::Fill {
+                filled: Q::from_u64(10),
+                basis: observed::Basis::TradedThrough { print_seq: Some(13) },
+                cash: None,
+            },
+        };
+        panel.observe(&fill_k, |r| {
+            emitted.push(r.clone());
+            Ok(())
+        })?;
+        panel.observe(&fill_p, |r| {
+            emitted.push(r.clone());
+            Ok(())
+        })?;
+        assert!(emitted.is_empty());
+
+        let mk_award = |listing: Key, side: Side, positive: bool, cut: u64| {
+            Some(Box::new(reading::outcome::Award {
+                listing,
+                asset: exact::name::Asset::of(Scoped::of(b"currency", b"USD")),
+                side,
+                amount: if positive { Q::one() } else { Q::zero() },
+                long_unit: if positive { Q::one() } else { Q::zero() },
+                basis: None,
+                label: if positive { "yes".into() } else { "no".into() },
+                preliminary: false,
+                determination: exact::num::Mag::from_u64(cut),
+                schedule: reading::outcome::Schedule::default(),
+            }))
+        };
+        let settle_k = Label {
+            id: tape::blob::sha256_bytes(b"settle-k"),
+            action: kalshi_rtt_subj.action_id,
+            usable: 14,
+            horizon_ns: 0,
+            observed_through: 14,
+            censored: false,
+            censor_cause: observed::CensorCause::None,
+            elapsed_ns: None,
+            change: false,
+            kind: observed::Kind::Settled {
+                outcome: kalshi_rtt_subj.listing.clone(),
+                grade: "yes".into(),
+                pay: Q::one(),
+                long: mk_award(kalshi_rtt_subj.listing.clone(), Side::Buy, true, 14),
+                short: mk_award(kalshi_rtt_subj.listing.clone(), Side::Sell, false, 14),
+                preliminary: false,
+            },
+        };
+        let settle_p = Label {
+            id: tape::blob::sha256_bytes(b"settle-p"),
+            action: pmus_1s_subj.action_id,
+            usable: 15,
+            horizon_ns: 0,
+            observed_through: 15,
+            censored: false,
+            censor_cause: observed::CensorCause::None,
+            elapsed_ns: None,
+            change: false,
+            kind: observed::Kind::Settled {
+                outcome: pmus_1s_subj.listing.clone(),
+                grade: "no".into(),
+                pay: Q::zero(),
+                long: mk_award(pmus_1s_subj.listing.clone(), Side::Buy, false, 15),
+                short: mk_award(pmus_1s_subj.listing.clone(), Side::Sell, true, 15),
+                preliminary: false,
+            },
+        };
+        panel.observe(&settle_k, |r| {
+            emitted.push(r.clone());
+            Ok(())
+        })?;
+        panel.observe(&settle_p, |r| {
+            emitted.push(r.clone());
+            Ok(())
+        })?;
+        assert_eq!(emitted.len(), 2);
+        assert!(emitted
+            .iter()
+            .all(|r| matches!(r, Publication::Outcome { .. })));
+        ledger.apply_direct(16, std::mem::take(&mut emitted))?;
+        assert!(ledger.unresolved_ids().is_empty());
+
+        // Retracting leg 0's settlement MUST emit `Publication::Retract` even with `point == None`.
+        let retract_k = Label {
+            id: tape::blob::sha256_bytes(b"retract-k"),
+            action: kalshi_rtt_subj.action_id,
+            usable: 17,
+            horizon_ns: 0,
+            observed_through: 17,
+            censored: false,
+            censor_cause: observed::CensorCause::None,
+            elapsed_ns: None,
+            change: false,
+            kind: observed::Kind::Retracted { label: settle_k.id },
+        };
+        panel.observe(&retract_k, |r| {
+            emitted.push(r.clone());
+            Ok(())
+        })?;
+        assert_eq!(emitted.len(), 1);
+        assert!(matches!(emitted[0], Publication::Retract { .. }));
+        ledger.apply_direct(18, std::mem::take(&mut emitted))?;
+        assert_eq!(ledger.unresolved_ids().len(), 1);
+
+        // Enrolling another multi-leg subject and censoring its fill MUST emit `Publication::Censored`.
+        let mut censored_subj = kalshi_rtt_subj.clone();
+        censored_subj.action_id = tape::blob::sha256_bytes(b"leg-censored");
+        panel.enroll_joint_leg(censored_subj.clone())?;
+        let fill_censored = Label {
+            id: tape::blob::sha256_bytes(b"fill-censored"),
+            action: censored_subj.action_id,
+            usable: 19,
+            horizon_ns: censored_subj.horizon_ns,
+            observed_through: 19,
+            censored: true,
+            censor_cause: observed::CensorCause::ExogenousGap,
+            elapsed_ns: Some(1_000_000),
+            change: false,
+            kind: observed::Kind::Fill {
+                filled: Q::zero(),
+                basis: observed::Basis::Displayed { book_seq: 19 },
+                cash: None,
+            },
+        };
+        panel.observe(&fill_censored, |r| {
+            emitted.push(r.clone());
+            Ok(())
+        })?;
+        assert_eq!(emitted.len(), 1);
+        assert!(matches!(emitted[0], Publication::Censored { .. }));
+
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
