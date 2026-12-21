@@ -16,8 +16,8 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 rustls-pki-types = "1"
 webpki-roots = "1"
 
-# The kernel's `tcp_info`, read by `tcp::round_trip`.
-[target.'cfg(target_os = "linux")'.dependencies]
+# The kernel's `tcp_info` / `TCP_CONNECTION_INFO`, read by `tcp::round_trip`.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]

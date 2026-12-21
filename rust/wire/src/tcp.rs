@@ -69,6 +69,106 @@ pub fn round_trip(socket: &impl std::os::fd::AsFd) -> std::io::Result<RoundTrip>
     })
 }
 
+/// The round trip of the connection `socket` is, as the macOS XNU kernel estimates it via
+/// `getsockopt(IPPROTO_TCP, TCP_CONNECTION_INFO)` (`<netinet/tcp.h>`).
+#[cfg(target_os = "macos")]
+pub fn round_trip(socket: &impl std::os::fd::AsFd) -> std::io::Result<RoundTrip> {
+    use std::io;
+    use std::mem::{offset_of, size_of, MaybeUninit};
+    use std::os::fd::AsRawFd;
+
+    // classified(wire_fact): macOS XNU <netinet/tcp.h> TCP_CONNECTION_INFO socket option constant
+    const TCP_CONNECTION_INFO: libc::c_int = 0x106;
+    // classified(wire_fact): macOS XNU <netinet/tcp_fsm.h> TCPS_ESTABLISHED connection state
+    const TCPS_ESTABLISHED: u8 = 4;
+    // classified(wire_fact): macOS XNU tcp_connection_info states tcpi_rttcur/tcpi_srtt/tcpi_rttvar in milliseconds
+    const NS_PER_MS: u64 = 1_000_000;
+
+    #[repr(C)]
+    struct TcpConnectionInfo {
+        tcpi_state: u8,
+        tcpi_snd_wscale: u8,
+        tcpi_rcv_wscale: u8,
+        pad1: u8,
+        tcpi_options: u32,
+        tcpi_flags: u32,
+        tcpi_rto: u32,
+        tcpi_maxseg: u32,
+        tcpi_snd_ssthresh: u32,
+        tcpi_snd_cwnd: u32,
+        tcpi_snd_wnd: u32,
+        tcpi_snd_sbbytes: u32,
+        tcpi_rcv_wnd: u32,
+        tcpi_rttcur: u32,
+        tcpi_srtt: u32,
+        tcpi_rttvar: u32,
+        tcpi_tfo_bits: u32,
+        tcpi_txpackets: u64,
+        tcpi_txbytes: u64,
+        tcpi_txretransmitbytes: u64,
+        tcpi_rxpackets: u64,
+        tcpi_rxbytes: u64,
+        tcpi_rxoutoforderbytes: u64,
+        tcpi_txretransmitpackets: u64,
+    }
+
+    let mut info = MaybeUninit::<TcpConnectionInfo>::zeroed();
+    let mut len = libc::socklen_t::try_from(size_of::<TcpConnectionInfo>())
+        .expect("the size of tcp_connection_info fits socklen_t");
+    // SAFETY: `info` is `len` writable bytes, `len` is a valid in-out length, and the kernel
+    // writes at most `len` bytes and stores how many it wrote.
+    let status = unsafe {
+        libc::getsockopt(
+            socket.as_fd().as_raw_fd(),
+            libc::IPPROTO_TCP,
+            TCP_CONNECTION_INFO,
+            info.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `TcpConnectionInfo` is integers only, so the zeroed value is valid, and the kernel
+    // overwrote its first `len` bytes with its own.
+    let info = unsafe { info.assume_init() };
+    let written = usize::try_from(len).expect("a length fits usize");
+    if written < offset_of!(TcpConnectionInfo, tcpi_rttvar) + size_of::<u32>() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this kernel's tcp_connection_info states no round trip",
+        ));
+    }
+    if info.tcpi_state != TCPS_ESTABLISHED {
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "TCP connection is not established",
+        ));
+    }
+    let has_packets = written >= offset_of!(TcpConnectionInfo, tcpi_rxpackets) + size_of::<u64>()
+        && info.tcpi_txpackets > 0
+        && info.tcpi_rxpackets > 0;
+    let smoothed_ms = if info.tcpi_srtt > 0 {
+        u64::from(info.tcpi_srtt)
+    } else if info.tcpi_rttcur > 0 {
+        u64::from(info.tcpi_rttcur)
+    } else if has_packets {
+        // XNU truncates sub-millisecond RTTs to integer 0 ms; conservatively bound at 1 ms so we
+        // never understate latency or emit an invalid 0 ns RTT sample on local/LAN links.
+        1
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "kernel has not yet sampled a TCP round trip",
+        ));
+    };
+    Ok(RoundTrip {
+        smoothed_ns: smoothed_ms * NS_PER_MS,
+        variation_ns: u64::from(info.tcpi_rttvar) * NS_PER_MS,
+        least_ns: None,
+    })
+}
+
 /// Low-latency TCP tuning applied to an order socket ([`tune_order_socket`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OrderSocketTuning {
@@ -412,8 +512,8 @@ impl std::io::Read for Stamped {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod rtt_tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream, UdpSocket};
@@ -436,7 +536,20 @@ mod tests {
         // A socket that is not TCP has no such thing, and says so.
         let datagram = UdpSocket::bind("127.0.0.1:0").expect("bind");
         assert!(round_trip(&datagram).is_err());
+        // An unestablished listening socket has no connection round trip on macOS.
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            round_trip(&listener).expect_err("listening socket is not established").kind(),
+            std::io::ErrorKind::NotConnected
+        );
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
 
     fn wall_ns() -> u64 {
         let now = std::time::SystemTime::now()
