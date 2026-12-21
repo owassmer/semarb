@@ -1215,12 +1215,16 @@ fn funded_pool(
     numeraire: &Key,
     spot_marks: &marks::Marks,
     now: &exact::instant::UtcInstant,
+    shadow_valuation: bool,
 ) -> Result<(PoolAccount, Q), String> {
     let domain = intake::clearing::domain_at(view, ledger, now)
         .map_err(|reason| format!("clearing domain: {reason}"))?;
     if domain.environment != "production" {
         return Err(format!("clearing environment {}", domain.environment));
     }
+    let no_custody = view
+        .word()
+        .is_none_or(|w| !w.custody.contains_key(&ledger.origin));
     let left = match view.check_funded(&ledger.origin, &ledger.account, &ledger.asset, &Q::zero()) {
         Funded::Admits { left } => left,
         Funded::Short { by } => {
@@ -1228,21 +1232,41 @@ fn funded_pool(
         }
         Funded::Invalid { reason } => {
             use exact::funding::FundingInvalid;
-            let reason = match reason {
-                FundingInvalid::ConservationRefused => "conservation refused",
-                FundingInvalid::BalanceMissing => "available balance lacks current keeper coverage",
-                FundingInvalid::ReserveMissing => "missing reserve",
-                FundingInvalid::ReserveNegative => "negative reserve",
-                FundingInvalid::DebitMissing => "missing debit",
-                FundingInvalid::DebitNegative => "negative debit",
-            };
-            return Err(reason.to_owned());
+            if shadow_valuation
+                && no_custody
+                && matches!(
+                    reason,
+                    FundingInvalid::ConservationRefused | FundingInvalid::BalanceMissing
+                )
+            {
+                // Read-only C3 shadow valuation (`--key` without `--word`): no custody inception
+                // (`Event::WordStated`) has been opened on this origin, so value against the real
+                // venue-attested available balance while `Engine` strips all outbound wire orders.
+                ledger
+                    .attested_available
+                    .clone()
+                    .ok_or_else(|| "missing available balance attestation".to_owned())?
+            } else {
+                let reason = match reason {
+                    FundingInvalid::ConservationRefused => "conservation refused",
+                    FundingInvalid::BalanceMissing => "available balance lacks current keeper coverage",
+                    FundingInvalid::ReserveMissing => "missing reserve",
+                    FundingInvalid::ReserveNegative => "negative reserve",
+                    FundingInvalid::DebitMissing => "missing debit",
+                    FundingInvalid::DebitNegative => "negative debit",
+                };
+                return Err(reason.to_owned());
+            }
         }
     };
     if left.is_negative() {
         return Err("funded balance below zero".into());
     }
-    let owned = ledger.attested_total_cash.clone().ok_or("missing cash attestation")?;
+    let owned = match &ledger.attested_total_cash {
+        Some(total) => total.clone(),
+        None if shadow_valuation && no_custody => left.clone(),
+        None => return Err("missing cash attestation".into()),
+    };
     let asset = scoped_key(ledger.asset.id());
     let numeraire_rate = if &asset == numeraire {
         Q::one()
@@ -1402,12 +1426,13 @@ impl BankrollState {
         BankrollIndex::default().freeze_at(view, compiler, numeraire, now, stamp.monotonic_ns, &clocks)
     }
 
-    fn with_marks(
+    pub(super) fn with_marks_mode(
         view: &Folded,
         compiler: &mut Compiler,
         numeraire: Key,
         now: &exact::instant::UtcInstant,
         spot_marks: &marks::Marks,
+        shadow_valuation: bool,
     ) -> Result<Self, String> {
         let mut pools = Vec::new();
         let mut holdings = Vec::new();
@@ -1417,7 +1442,7 @@ impl BankrollState {
         let mut refuse = |reason: String| *refusals.entry(reason).or_default() += 1;
 
         for (key, ledger) in view.accounts() {
-            match funded_pool(view, ledger, &numeraire, spot_marks, now) {
+            match funded_pool(view, ledger, &numeraire, spot_marks, now, shadow_valuation) {
                 Ok((pool, owned)) => {
                     cash_limits.insert(key.clone(), owned);
                     pools.push(pool);

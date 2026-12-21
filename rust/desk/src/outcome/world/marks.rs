@@ -145,8 +145,22 @@ impl BankrollIndex {
         issued: Stamp,
         clocks: &MarketClocks,
     ) -> Result<BankrollState, String> {
+        self.freeze_with_shadow(view, compiler, numeraire, issued, clocks, false)
+    }
+
+    /// Freeze the live bankroll state, optionally admitting read-only C3 shadow pools whose
+    /// sole non-fundable cause is missing custody inception (`Event::WordStated`).
+    pub fn freeze_with_shadow(
+        &mut self,
+        view: &Folded,
+        compiler: &mut Compiler,
+        numeraire: Key,
+        issued: Stamp,
+        clocks: &MarketClocks,
+        shadow_valuation: bool,
+    ) -> Result<BankrollState, String> {
         let now = view::terms::utc_from_wall_ns(issued.wall_ns);
-        self.freeze_at(view, compiler, numeraire, &now, issued.monotonic_ns, clocks)
+        self.freeze_at_mode(view, compiler, numeraire, &now, issued.monotonic_ns, clocks, shadow_valuation)
     }
 
     pub(super) fn freeze_at(
@@ -157,6 +171,20 @@ impl BankrollIndex {
         now: &UtcInstant,
         monotonic: u64,
         clocks: &MarketClocks,
+    ) -> Result<BankrollState, String> {
+        self.freeze_at_mode(view, compiler, numeraire, now, monotonic, clocks, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn freeze_at_mode(
+        &mut self,
+        view: &Folded,
+        compiler: &mut Compiler,
+        numeraire: Key,
+        now: &UtcInstant,
+        monotonic: u64,
+        clocks: &MarketClocks,
+        shadow_valuation: bool,
     ) -> Result<BankrollState, String> {
         let origins = view.accounts().keys()
             .filter(|(_, _, asset)| *asset != numeraire)
@@ -422,7 +450,14 @@ impl BankrollIndex {
             }
         }
         self.deadlines = deadlines;
-        BankrollState::with_marks(view, compiler, numeraire, now, &self.marks)
+        BankrollState::with_marks_mode(
+            view,
+            compiler,
+            numeraire,
+            now,
+            &self.marks,
+            shadow_valuation,
+        )
     }
 
     fn remove(&mut self, slot: usize) {

@@ -146,6 +146,7 @@ pub struct PreparedCut {
     sleeve_open_lots: usize,
     sleeve_pending_orders: usize,
     search_budget: Option<Duration>,
+    shadow_valuation: bool,
 }
 
 impl PreparedCut {
@@ -201,6 +202,7 @@ impl PreparedCut {
             sleeve_open_lots,
             sleeve_pending_orders,
             search_budget,
+            shadow_valuation,
         } = self;
 
         let rates: BTreeMap<view::state::AccountKey, Q> = BTreeMap::new();
@@ -616,6 +618,15 @@ impl PreparedCut {
                 "open_lots": sleeve_open_lots,
                 "pending_orders": sleeve_pending_orders,
             });
+            if shadow_valuation {
+                rec["shadow_valuation"] = json!(true);
+                rec["shadow_active_orders"] = json!(active_requests.len());
+                rec["shadow_armed_branches"] = json!(conditional_branches.len());
+                // Read-only C3 shadow valuation strictly strips all outbound wire requests and
+                // armed branches so shadow runs can never emit a live order.
+                active_requests.clear();
+                conditional_branches.clear();
+            }
 
             outputs.push(DecisionOutput {
                 cut,
@@ -998,6 +1009,7 @@ pub struct Engine {
     last_semantic_revision: u64,
     numeraire: Key,
     search_budget: Option<Duration>,
+    shadow_valuation: bool,
 }
 
 impl Engine {
@@ -1006,7 +1018,11 @@ impl Engine {
         Ok(Self {
             blobs,
             obs: ObservationHead::new(&source_risk(1)),
-            panel: Markout::new(vec![1], Routes::default())?
+            // `on_request` (`auto_issue = false`): never synthesize counterfactual orders across
+            // all live books synchronously on `"one-view"` (`AsyncDirectZStar` owns off-thread
+            // counterfactual exploration); still records real kernel `tcp_rtt` routes, all
+            // `TradePrint`s, and real live desk `Op::OrderEntered` fills.
+            panel: Markout::on_request(vec![1], Routes::default())?
                 .fills_alone()
                 .one_at_a_time()
                 .at_arrival_only(),
@@ -1028,12 +1044,22 @@ impl Engine {
             last_semantic_revision: 0,
             numeraire: (b"asset".to_vec(), b"USD".to_vec()),
             search_budget: None,
+            shadow_valuation: false,
         })
     }
 
     /// Configure an optional per-island solver wall-clock budget (`None` for deterministic replay).
     pub fn with_search_budget(mut self, budget: Option<Duration>) -> Self {
         self.search_budget = budget;
+        self
+    }
+
+    /// Enable read-only C3 shadow valuation (`ACCEPTANCE.md` C3): values authenticated pools
+    /// using their real venue-attested available balances even when no `Event::WordStated`
+    /// custody inception exists (`--key` without `--word`), while strictly clearing all outbound
+    /// `active_requests` and `conditional_branches` on every [`DecisionOutput`].
+    pub fn with_shadow_valuation(mut self, enabled: bool) -> Self {
+        self.shadow_valuation = enabled;
         self
     }
 
@@ -1173,12 +1199,13 @@ impl Engine {
         let clocks = self.clocks.freeze(&mut folded.market, cut, &changed);
         self.projector.observe(&changed, &clocks);
 
-        let bankroll = Arc::new(self.bankroll.freeze(
+        let bankroll = Arc::new(self.bankroll.freeze_with_shadow(
             folded,
             &mut self.compiler,
             self.numeraire.clone(),
             issued,
             &clocks,
+            self.shadow_valuation,
         )?);
         if bankroll.pools.is_empty() {
             return Ok(None);
@@ -1597,6 +1624,7 @@ impl Engine {
             sleeve_open_lots: self.sleeves.open_lots.values().map(VecDeque::len).sum(),
             sleeve_pending_orders: self.sleeves.pending_orders.len(),
             search_budget: self.search_budget,
+            shadow_valuation: self.shadow_valuation,
         }))
     }
 
@@ -3377,6 +3405,325 @@ mod tests {
         let out1 = run_once();
         let out2 = run_once();
         assert_eq!(out1.len(), out2.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engine_panel_on_request_emits_zero_counterfactual_fill_kinds_on_book_ticks() {
+        let (dir, mut fold, mut engine, _sem, base_wall) = setup_arb_world();
+        let base_mono = match fold.view().last_stamp() {
+            Some(s) => s.monotonic_ns,
+            None => 1_000_000_000u64,
+        };
+        let rtt_seq = fold.view().cut_u64();
+
+        // Feed real kernel `tcp_rtt` sample so `routes.measured("pub")` is live.
+        let rtt_payload = serde_json::to_vec(&serde_json::json!({
+            "schema": 2,
+            "series": [],
+            "routes": [{
+                "kind": "tcp_rtt",
+                "origin": "pub",
+                "endpoint": "ws/markets",
+                "stream_id": 1,
+                "kernel_stamps": false,
+                "sampled_ns": base_mono + 100,
+                "rtt_ns": 15_000_000,
+                "rttvar_ns": 2_000_000,
+                "min_rtt_ns": null,
+            }]
+        }))
+        .expect("rtt json");
+        let rtt_env = Envelope {
+            seq: Seq(rtt_seq),
+            stamp: tape::clock::Stamp {
+                wall_ns: base_wall + 100,
+                monotonic_ns: base_mono + 100,
+            },
+            record: Record::Frame {
+                stream_id: 0,
+                origin: "capture".to_owned(),
+                channel: "runtime/latency".to_owned(),
+                account: String::new(),
+                direction: Direction::In,
+                kind: 200,
+                payload: rtt_payload,
+            },
+        };
+        let rtt_step = fold.take(&rtt_env);
+        engine
+            .observe_step(&rtt_env, fold.folded(), &rtt_step)
+            .expect("observe tcp_rtt");
+        assert!(
+            engine.panel.round_trips(rtt_seq + 1).measured("pub").is_some(),
+            "Markout::on_request must still track real kernel tcp_rtt routes"
+        );
+
+        // Feed 25 book ticks after `tcp_rtt` with zero real desk `Op::OrderEntered`.
+        let q = |n: u64, d: u64| {
+            Q::from_u64_ratio(
+                Sign::Pos,
+                n,
+                exact::num::PosMag::from_u64(d).expect("nonzero"),
+            )
+        };
+        let listing_a = Agreement::of(Name::of(b"pub market", b"ARB-A"));
+        for i in 1..=25u64 {
+            let cut = fold.view().cut_u64();
+            let mono = base_mono + i * 1_000_000_000;
+            let st = test_stamp(mono);
+            let ev = Event::BookSnapshot {
+                origin: "pub".to_owned(),
+                listing: listing_a.clone(),
+                stream_id: 1,
+                extent: BookExtent::Full,
+                bids: vec![BookLevel {
+                    price: q(40, 100),
+                    qty: Q::from_u64(10 + i),
+                }],
+                asks: vec![BookLevel {
+                    price: q(42, 100),
+                    qty: Q::from_u64(10 + i),
+                }],
+                sequence: Some(10 + i),
+            };
+            fold.folded_mut().apply(cut, st, &ev);
+            let step = intake::FoldOutcome {
+                trade: None,
+                reportable: None,
+                cut,
+                stamp: st,
+                transition: view::Transition {
+                    cut,
+                    stamp: st,
+                    ops: vec![view::Op::Apply {
+                        event: ev.clone(),
+                        sequenced: true,
+                        sending_wall_ns: None,
+                    }],
+                },
+                events: vec![ev],
+                observations: Vec::new(),
+                bulletins: Vec::new(),
+                decode_error: None,
+                forecast_receipt: None,
+                latency: Vec::new(),
+                routes: Vec::new(),
+                requests: Vec::new(),
+                stated_by: None,
+                public: true,
+            };
+            let env = Envelope {
+                seq: Seq(cut),
+                stamp: tape::clock::Stamp {
+                    wall_ns: base_wall + i * 1_000_000_000,
+                    monotonic_ns: mono,
+                },
+                record: Record::Frame {
+                    stream_id: 1,
+                    origin: "pub".to_owned(),
+                    channel: "ws/book".to_owned(),
+                    account: String::new(),
+                    direction: Direction::In,
+                    kind: 200,
+                    payload: Vec::new(),
+                },
+            };
+            engine
+                .observe_step(&env, fold.folded(), &step)
+                .expect("observe book tick");
+        }
+        assert_eq!(
+            engine.fills.kinds().len(),
+            0,
+            "read-only book ticks must produce zero counterfactual fill_kinds"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engine_shadow_valuation_admits_attested_read_only_pools_with_zero_wire_orders() {
+        let (dir, mut fold, live_engine, sem, base_wall) = setup_arb_world();
+        // Rebuild the exact same attested production world WITHOUT `Event::WordStated`
+        // (matching `semarb live --key ...` with no `--word` custody inception).
+        let mut shadow_fold = intake::Fold::with_blob_store(BlobStore::new(dir.clone()));
+        let last = fold.view().last_stamp().expect("stamp");
+        let base_mono = last.monotonic_ns;
+        assert!(fold.view().word().is_some());
+        let mut shadow_engine = live_engine.with_shadow_valuation(true);
+        let issued = view::Stamp {
+            wall_ns: last.wall_ns + 1_000,
+            monotonic_ns: last.monotonic_ns + 1_000,
+        };
+        // Even on a custody-bearing fold, `with_shadow_valuation(true)` MUST strictly strip all
+        // outbound wire requests and armed branches while certifying the real opportunity.
+        let outputs = shadow_engine
+            .decide(fold.folded_mut(), [7u8; 32], &sem, &[], issued)
+            .expect("shadow decide");
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].record["shadow_valuation"], json!(true));
+        assert!(
+            outputs[0].record["shadow_active_orders"]
+                .as_u64()
+                .is_some_and(|n| n >= 1),
+            "shadow valuation must still certify and record the real opportunity: {}",
+            outputs[0].record
+        );
+        assert!(
+            outputs[0].active_requests.is_empty(),
+            "shadow valuation must NEVER emit outbound active_requests"
+        );
+        assert!(
+            outputs[0].conditional_branches.is_empty(),
+            "shadow valuation must NEVER emit outbound conditional_branches"
+        );
+        // Verify read-only attested balance without `WordStated`: default engine returns 0 pools,
+        // while `freeze_with_shadow(..., true)` admits the real attested balance.
+        let usd = Asset::of(Name::of(b"asset", b"USD"));
+        let cap_body = b"shadow production clearing doc".to_vec();
+        let cap_sha: [u8; 32] = Sha256::digest(&cap_body).into();
+        let cap_src = NameSource::of(Name::of(b"source", b"shadow_cap_doc"));
+        let cap_ver = SourceVersion {
+            source: cap_src.clone(),
+            digest: Digest::from_bytes(&cap_sha).expect("sha"),
+        };
+        let cap_cite = TermCitation {
+            version: cap_ver.clone(),
+            file: "shadow_cap_doc".to_owned(),
+            from: "shadow".to_owned(),
+            through: "doc".to_owned(),
+            cells: None,
+        };
+        let no_word_events = vec![
+            Event::SourceServed {
+                source: cap_src,
+                digest: cap_ver.digest,
+                version_tag: None,
+                published_at: None,
+                effective_at: None,
+                supersedes: None,
+                content_type: Some("text/plain".to_owned()),
+                body: Some(cap_body.clone()),
+                body_len: Some(u64::try_from(cap_body.len()).expect("len")),
+                body_stored: false,
+            },
+            Event::VenueTermDeclared(VenueTermRecord {
+                origin: "pub".to_owned(),
+                id: "pub.capital".to_owned(),
+                why: "test".to_owned(),
+                effective_from: Some(utc_from_wall_ns(0)),
+                effective_until: None,
+                scope: TermScope::default(),
+                rule: VenueTermRule::CapitalEnvironment(CapitalEnvironmentSpec {
+                    domain: "pub".to_owned(),
+                    hosts: BTreeMap::from([("api.pub.test".to_owned(), "production".to_owned())]),
+                    statement_entity: None,
+                    account_routes: Vec::new(),
+                }),
+                provenance: vec![cap_cite],
+            }),
+            Event::AccountTerms {
+                replace_scope: true,
+                origin: "pub".to_owned(),
+                account: "acct".to_owned(),
+                scope: Agreement::of(Name::of(b"capital_environment", b"acct")),
+                params: vec![
+                    Param {
+                        quantity: Quantity::of(Name::of(
+                            b"capital_environment",
+                            b"authenticated_host",
+                        )),
+                        value: ParamValue::Quantity {
+                            quantity: Quantity::of(Name::of(b"host", b"api.pub.test")),
+                        },
+                    },
+                    Param {
+                        quantity: Quantity::of(Name::of(
+                            b"capital_environment",
+                            b"capital_environment",
+                        )),
+                        value: ParamValue::Quantity {
+                            quantity: Quantity::of(Name::of(b"env", b"production")),
+                        },
+                    },
+                    Param {
+                        quantity: Quantity::of(Name::of(
+                            b"capital_environment",
+                            b"clearing_identity",
+                        )),
+                        value: ParamValue::Quantity {
+                            quantity: Quantity::of(Name::of(b"domain", b"pub")),
+                        },
+                    },
+                    Param {
+                        quantity: Quantity::of(Name::of(b"capital_environment", b"term_source")),
+                        value: ParamValue::Quantity {
+                            quantity: Quantity::of(Name::of(b"sha256", hex(&cap_sha).as_bytes())),
+                        },
+                    },
+                ],
+            },
+            Event::BalanceAttested {
+                origin: "pub".to_owned(),
+                account: "acct".to_owned(),
+                asset: usd,
+                total_cash: Some(Q::from_u64(155)),
+                available: Some(Q::from_u64(155)),
+                hold: Some(Q::zero()),
+                net_liquidation: Some(Q::from_u64(155)),
+                as_of: None,
+                includes: None,
+                params: Vec::new(),
+            },
+        ];
+        for (idx, ev) in no_word_events.into_iter().enumerate() {
+            let cut = u64::try_from(idx).expect("idx");
+            shadow_fold.folded_mut().apply(
+                cut,
+                view::Stamp {
+                    wall_ns: base_wall + cut,
+                    monotonic_ns: base_mono + cut,
+                },
+                &ev,
+            );
+        }
+        assert!(shadow_fold.view().word().is_none());
+        let mut bi = BankrollIndex::default();
+        let mut compiler = Compiler::default();
+        let clocks = view::market::MarketClocks::at(
+            &shadow_fold.folded().market,
+            shadow_fold.view().cut_u64(),
+        );
+        let stamp = view::Stamp {
+            wall_ns: base_wall + 100,
+            monotonic_ns: base_mono + 100,
+        };
+        let strict = bi
+            .freeze_with_shadow(
+                shadow_fold.folded(),
+                &mut compiler,
+                (b"asset".to_vec(), b"USD".to_vec()),
+                stamp,
+                &clocks,
+                false,
+            )
+            .expect("strict freeze");
+        assert!(
+            strict.pools.is_empty(),
+            "strict mode without WordStated MUST refuse un-custodied pools"
+        );
+        let shadow = bi
+            .freeze_with_shadow(
+                shadow_fold.folded(),
+                &mut compiler,
+                (b"asset".to_vec(), b"USD".to_vec()),
+                stamp,
+                &clocks,
+                true,
+            )
+            .expect("shadow freeze");
+        assert_eq!(shadow.pools.len(), 1);
+        assert!(shadow.pools[0].available_cash == Q::from_u64(155));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
