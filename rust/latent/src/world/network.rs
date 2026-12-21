@@ -737,19 +737,27 @@ impl Coder {
             }
         }
         if !unread.is_empty() {
-            let texts: Vec<&Text> = unread.iter().map(|u| u.text).collect();
-            let triples = self.read_triples(&texts)?;
-            for (u, triple) in unread.iter().zip(triples) {
-                let reading = match (&self.kept, &u.tokens) {
-                    (Some(kept), Some(tokens)) => kept.put(tokens, &triple)?,
-                    (None, None) => triple,
-                    (Some(_), None) | (None, Some(_)) => {
-                        return Err("a reading without its tokens".into())
-                    }
-                };
-                held.readings.insert(u.key, Arc::new(reading));
+            unread.sort_by_key(|u| u.text.tokens.len());
+            let is_cuda = super::is_cuda_device(&self.device);
+            let mut rest = unread.as_slice();
+            while !rest.is_empty() {
+                let take = coding_microbatch_span(rest, |u| u.text.tokens.len(), is_cuda, SWEEP_TOKENS);
+                let (slice, after) = rest.split_at(take);
+                let texts: Vec<&Text> = slice.iter().map(|u| u.text).collect();
+                let triples = self.read_triples(&texts)?;
+                for (u, triple) in slice.iter().zip(triples) {
+                    let reading = match (&self.kept, &u.tokens) {
+                        (Some(kept), Some(tokens)) => kept.put(tokens, &triple)?,
+                        (None, None) => triple,
+                        (Some(_), None) | (None, Some(_)) => {
+                            return Err("a reading without its tokens".into())
+                        }
+                    };
+                    held.readings.insert(u.key, Arc::new(reading));
+                }
+                held.read += u64::try_from(slice.len()).map_err(|_| "a count of texts")?;
+                rest = after;
             }
-            held.read += u64::try_from(unread.len()).map_err(|_| "a count of texts")?;
         }
         let mut out = Vec::with_capacity(groups.len() * HIDDEN);
         for group in groups {
@@ -830,18 +838,12 @@ impl Coder {
             }
         }
         fresh.sort_by_key(|(_, text)| text.tokens.len());
+        let is_cuda = super::is_cuda_device(&self.device);
         let mut rest = fresh.as_slice();
         while !rest.is_empty() {
-            let mut take = 0;
-            let mut tokens = 0;
-            for (_, text) in rest {
-                if take > 0 && tokens + text.tokens.len() > call {
-                    break;
-                }
-                tokens += text.tokens.len();
-                take += 1;
-            }
+            let take = coding_microbatch_span(rest, |(_, t)| t.tokens.len(), is_cuda, call);
             let (slice, after) = rest.split_at(take);
+            let tokens: usize = slice.iter().map(|(_, t)| t.tokens.len()).sum();
             let refs: Vec<&Text> = slice.iter().map(|(_, t)| *t).collect();
             let triples = self.read_triples(&refs)?;
             for ((digest, _), triple) in slice.iter().zip(&triples) {
@@ -855,8 +857,50 @@ impl Coder {
     }
 }
 
-// classified(measured_machine): tokens of texts read in one pooling call of a sweep
+// classified(measured_machine): tokens of texts read in one pooling call of a GPU sweep
 pub const SWEEP_TOKENS: usize = 1 << 17;
+// classified(measured_machine): maximum texts per CPU DeBERTa micro-batch keeping transient attention tensors < 25 MiB on 8 GiB hosts
+const CPU_CODING_MAX_TEXTS: usize = 8;
+// classified(measured_machine): maximum padded token area (batch * max_len) per CPU DeBERTa micro-batch preventing O(B*L^2) swap spikes
+const CPU_CODING_MAX_PADDED_TOKENS: usize = 1_024;
+
+/// Choose the next length-sorted micro-batch size for `Coder::means` / `Coder::keep_in`.
+/// On CUDA accelerators, fills up to `token_budget` for high tensor-core occupancy; on CPU,
+/// bounds both batch size and `batch * max_len` padded area so mixed short+long rulebooks never
+/// allocate multi-gigabyte `O(B * L^2)` attention matrices on 8 GiB hosts.
+fn coding_microbatch_span<T>(
+    sorted: &[T],
+    len_of: impl Fn(&T) -> usize,
+    is_cuda: bool,
+    token_budget: usize,
+) -> usize {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let mut take = 0usize;
+    let mut raw_tokens = 0usize;
+    for item in sorted {
+        let n = len_of(item);
+        if take > 0 {
+            if is_cuda {
+                if raw_tokens + n > token_budget {
+                    break;
+                }
+            } else {
+                let next_take = take + 1;
+                let padded_area = next_take.checked_mul(n);
+                if next_take > CPU_CODING_MAX_TEXTS
+                    || padded_area.is_none_or(|area| area > CPU_CODING_MAX_PADDED_TOKENS)
+                {
+                    break;
+                }
+            }
+        }
+        raw_tokens += n;
+        take += 1;
+    }
+    take
+}
 
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Kept {
@@ -2835,5 +2879,32 @@ mod tests {
                 .all(|x| *x == 0.));
         }
         Ok(())
+    }
+
+    #[test]
+    fn cpu_coding_microbatch_span_bounds_padded_area_and_preserves_cuda_budget() {
+        // Short 40-token passages cap at CPU_CODING_MAX_TEXTS = 8 (8 * 40 = 320 <= 1024).
+        let short = vec![40usize; 20];
+        assert_eq!(
+            coding_microbatch_span(&short, |&n| n, false, SWEEP_TOKENS),
+            CPU_CODING_MAX_TEXTS
+        );
+        // Long 512-token passages cap at 2 (2 * 512 = 1024 <= 1024, 3 * 512 = 1536 > 1024).
+        let long = vec![512usize; 10];
+        assert_eq!(
+            coding_microbatch_span(&long, |&n| n, false, SWEEP_TOKENS),
+            2
+        );
+        // Single extra-long passage (> 1024 tokens) still makes progress with batch = 1.
+        let huge = vec![1_500usize, 1_600usize];
+        assert_eq!(
+            coding_microbatch_span(&huge, |&n| n, false, SWEEP_TOKENS),
+            1
+        );
+        // CUDA path preserves full SWEEP_TOKENS budget across all 20 short passages.
+        assert_eq!(
+            coding_microbatch_span(&short, |&n| n, true, SWEEP_TOKENS),
+            20
+        );
     }
 }
