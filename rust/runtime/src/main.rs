@@ -17,6 +17,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -275,37 +276,13 @@ fn live_coupled_candidates(
     if sem_snap.lowered.factors.is_empty() && sem_snap.lowered.credal_factors.is_empty() {
         return Vec::new();
     }
-    // Index active executable books by `(registry_bytes, code_bytes)` once for O(1) factor lookup.
-    let mut live_books: std::collections::HashMap<(&[u8], &[u8]), LiveBookLeg<'_>> =
-        std::collections::HashMap::new();
-    for cell in folded.market.cells() {
-        let Some(book) = cell.book.as_ref() else {
-            continue;
-        };
-        let has_bid = !book.bids.is_empty();
-        let has_ask = !book.asks.is_empty();
-        if !has_bid && !has_ask {
-            continue;
-        }
-        let id = cell.listing.id();
-        live_books.insert(
-            (id.registry(), id.code()),
-            LiveBookLeg {
-                origin: cell.origin.as_str(),
-                cell,
-                has_bid,
-                has_ask,
-            },
-        );
-    }
-    if live_books.is_empty() {
-        return Vec::new();
-    }
 
-    let buy = view::OrderIntent::BuyLong.yes_side();
-    let sell = view::OrderIntent::SellLong.yes_side();
+    // Filter factors against `touched_books` FIRST before touching `folded.market` so quiet book
+    // ticks on uncoupled listings cost O(1) with zero HashMap allocations or 19k-cell scans.
     let mut cross_factors: Vec<&JointFactor> = Vec::new();
     let mut same_factors: Vec<&JointFactor> = Vec::new();
+    let mut needed_claims: std::collections::HashSet<(&[u8], &[u8])> =
+        std::collections::HashSet::new();
     for factor in sem_snap
         .lowered
         .factors
@@ -324,6 +301,9 @@ fn live_coupled_candidates(
         {
             continue;
         }
+        for c in &factor.claims {
+            needed_claims.insert((c.registry.as_bytes(), c.code.as_bytes()));
+        }
         let is_cross = factor
             .claims
             .first()
@@ -334,7 +314,45 @@ fn live_coupled_candidates(
             same_factors.push(factor);
         }
     }
+    if needed_claims.is_empty() {
+        return Vec::new();
+    }
 
+    // Populate live books strictly for the small set of claims belonging to matched factors.
+    let mut live_books: std::collections::HashMap<(&[u8], &[u8]), LiveBookLeg<'_>> =
+        std::collections::HashMap::with_capacity(needed_claims.len());
+    for cell in folded.market.cells() {
+        let id = cell.listing.id();
+        if !needed_claims.contains(&(id.registry(), id.code())) {
+            continue;
+        }
+        let Some(book) = cell.book.as_ref() else {
+            continue;
+        };
+        let has_bid = !book.bids.is_empty();
+        let has_ask = !book.asks.is_empty();
+        if !has_bid && !has_ask {
+            continue;
+        }
+        live_books.insert(
+            (id.registry(), id.code()),
+            LiveBookLeg {
+                origin: cell.origin.as_str(),
+                cell,
+                has_bid,
+                has_ask,
+            },
+        );
+        if live_books.len() == needed_claims.len() {
+            break;
+        }
+    }
+    if live_books.is_empty() {
+        return Vec::new();
+    }
+
+    let buy = view::OrderIntent::BuyLong.yes_side();
+    let sell = view::OrderIntent::SellLong.yes_side();
     let mut out = Vec::new();
     for factor in cross_factors.into_iter().chain(same_factors) {
         if out.len() >= MAX_COUPLED_CANDIDATES_PER_STEP {
@@ -648,6 +666,7 @@ struct LiveConsumer {
     engine: Engine,
     guards: Arc<Mutex<Option<Arc<GuardBook>>>>,
     queue: Arc<SolveQueue>,
+    decisions_emitted: Arc<AtomicU64>,
     steps: u64,
     last_status_at: Instant,
     last_cut: u64,
@@ -704,12 +723,23 @@ impl LiveConsumer {
                 },
             })
         });
+        let zstar_json = self.zstar.as_ref().map(|z| {
+            let (active_tracks, track_slots) = z.history_tracks();
+            json!({
+                "active_bounds": self.last_zstar_bounds,
+                "active_tracks": active_tracks,
+                "track_slots": track_slots,
+                "report": z.report(),
+            })
+        });
         let status = json!({
             "tag": tag,
             "cut": self.last_cut,
             "steps": self.steps,
             "market_books": self.last_books,
+            "decisions_emitted": self.decisions_emitted.load(Ordering::Relaxed),
             "zstar_active_bounds": self.last_zstar_bounds,
+            "zstar": zstar_json,
             "engine_census": self.engine.census(),
             "s1": s1_json,
         });
@@ -832,6 +862,7 @@ fn spawn_solver_worker(
     ctx: OneViewContext,
     queue: Arc<SolveQueue>,
     guards_slot: Arc<Mutex<Option<Arc<GuardBook>>>>,
+    decisions_emitted: Arc<AtomicU64>,
 ) -> Result<Vec<JoinHandle<()>>, String> {
     *guards_slot.lock().expect("guards handle poisoned") = Some(Arc::clone(&ctx.guards));
     let handle = thread::Builder::new()
@@ -846,6 +877,22 @@ fn spawn_solver_worker(
                     }
                 };
                 for output in outputs {
+                    let count = decisions_emitted.fetch_add(1, Ordering::Relaxed) + 1;
+                    let summary = json!({
+                        "n": count,
+                        "cut": output.cut,
+                        "scope_key": output.scope_key,
+                        "scope_origins": output.scope_origins,
+                        "shadow_valuation": output.record.get("shadow_valuation"),
+                        "shadow_active_orders": output.record.get("shadow_active_orders"),
+                        "shadow_armed_branches": output.record.get("shadow_armed_branches"),
+                        "active_orders": output.active_requests.len(),
+                        "armed_branches": output.conditional_branches.len(),
+                        "modeled_discounted_net_lower_usd": output.record.get("modeled_discounted_net_lower_usd"),
+                        "acts": output.record.get("acts"),
+                        "refusals": output.record.get("refusals"),
+                    });
+                    eprintln!("semarb: decision {summary}");
                     let branches = convert_branches(&output.conditional_branches);
                     if let Err(err) = ctx.publish_decision(
                         output.cut,
@@ -1043,9 +1090,12 @@ fn run_live(args: Vec<String>) -> Result<(), String> {
         Some(path) => BlobStore::new(path.clone()),
         None => BlobStore::for_tape_dir(&directory),
     };
-    let engine = Engine::new(blobs.clone())?.with_search_budget(search_budget);
+    let engine = Engine::new(blobs.clone())?
+        .with_search_budget(search_budget)
+        .with_shadow_valuation(word_path.is_none());
     let queue = SolveQueue::new();
     let guards_slot: Arc<Mutex<Option<Arc<GuardBook>>>> = Arc::new(Mutex::new(None));
+    let decisions_emitted = Arc::new(AtomicU64::new(0));
     let consumer = LiveConsumer {
         tape_dir: directory.clone(),
         blobs,
@@ -1058,6 +1108,7 @@ fn run_live(args: Vec<String>) -> Result<(), String> {
         engine,
         guards: Arc::clone(&guards_slot),
         queue: Arc::clone(&queue),
+        decisions_emitted: Arc::clone(&decisions_emitted),
         steps: 0,
         last_status_at: Instant::now(),
         last_cut: 0,
@@ -1081,7 +1132,7 @@ fn run_live(args: Vec<String>) -> Result<(), String> {
     };
     let worker_queue = Arc::clone(&queue);
     let reason = run_with_one_view(config, stop, consumer, move |ctx| {
-        spawn_solver_worker(ctx, worker_queue, guards_slot)
+        spawn_solver_worker(ctx, worker_queue, guards_slot, decisions_emitted)
     })?;
     queue.wake();
     eprintln!("semarb: stopped cleanly ({reason})");
@@ -1148,7 +1199,9 @@ fn replay_tape(opts: ReplayOptions) -> Result<serde_json::Value, String> {
         }
         None => None,
     };
-    let mut engine = Engine::new(blobs)?.with_search_budget(opts.search_budget);
+    let mut engine = Engine::new(blobs)?
+        .with_search_budget(opts.search_budget)
+        .with_shadow_valuation(true);
     let mut reader = TapeReader::open(&opts.tape_dir)
         .map_err(|err| format!("open tape {}: {err}", opts.tape_dir.display()))?;
 
@@ -1595,6 +1648,7 @@ mod tests {
             engine: Engine::new(blobs).expect("engine"),
             guards: Arc::new(Mutex::new(Some(Arc::clone(&guards)))),
             queue,
+            decisions_emitted: Arc::new(AtomicU64::new(0)),
             steps: 0,
             last_status_at: Instant::now(),
             last_cut: 0,

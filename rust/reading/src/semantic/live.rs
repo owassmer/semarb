@@ -1724,6 +1724,17 @@ impl Listed {
         out
     }
 
+    /// Zero-copy shared view of the listing's text and governing PDF pages for off-`"one-view"`
+    /// async neural weighing (O(1) `Arc` clones instead of duplicating multi-page PDF strings).
+    fn shared_bodies(&self) -> BTreeMap<String, Arc<str>> {
+        let mut out = BTreeMap::new();
+        out.insert(self.read.layer(), Arc::from(self.read.text.as_str()));
+        for (layer, text) in &self.binding.governing {
+            out.insert(layer.clone(), Arc::clone(text));
+        }
+        out
+    }
+
     /// Each number its texts write, in order, as the span that writes it.
     fn slots(&self) -> Result<Vec<(String, ByteSpan)>, String> {
         let layer = self.read.layer();
@@ -2296,8 +2307,13 @@ type FixingAnchor = (Arc<str>, Arc<WallAuthority>);
 type FixingCache = HashMap<ClaimId, Option<FixingAnchor>>;
 
 /// System One's fold: the hypergraph of every listing's reading, kept current per receipt.
-/// Queued off-`"one-view"` multi-program weighing job `(cache_key, text_bodies, alternatives)`.
-pub type PendingLiveWeigh = (String, BTreeMap<String, String>, Vec<Vec<TypedEdge>>);
+/// Queued off-`"one-view"` multi-program weighing job `(cache_key, shared_bodies, alternatives)`.
+pub type PendingLiveWeigh = (String, BTreeMap<String, Arc<str>>, Vec<Vec<TypedEdge>>);
+
+/// Queued off-`"one-view"` unseen governing document `(digest, [(1-based page, layer_hex, text)])`,
+/// reusing already-extracted `Arc<str>` pages so `"one-view-s1-reader"` never re-runs `pdf_extract`
+/// and yields round-robin after every single page.
+pub type PendingLiveDoc = ([u8; 32], Vec<(usize, String, Arc<str>)>);
 
 pub struct SystemOne {
     /// Exclusive receipt cut from which this fold booted via [`Self::boot_from_view`] (`0` for cut-0 folds).
@@ -2469,7 +2485,7 @@ pub struct SystemOne {
     /// Program-weighing keys already queued for async GLiNER2.5 scoring.
     queued_live_weighs: BTreeSet<String>,
     /// Unseen governing documents awaiting async zero-decode GLiNER2.5 extraction off `"one-view"`.
-    pending_live_docs: Vec<([u8; 32], Arc<[u8]>)>,
+    pending_live_docs: Vec<PendingLiveDoc>,
     /// Unseen inline texts awaiting async zero-decode canonical partition classification.
     pending_live_inlines: Vec<([u8; 32], String)>,
     /// Competing multi-program readings awaiting async off-`"one-view"` GLiNER2.5 weighing.
@@ -2810,7 +2826,7 @@ impl SystemOne {
     }
 
     /// Drain unseen governing documents queued for asynchronous zero-decode GLiNER2.5 extraction.
-    pub fn take_pending_live_docs(&mut self) -> Vec<([u8; 32], Arc<[u8]>)> {
+    pub fn take_pending_live_docs(&mut self) -> Vec<PendingLiveDoc> {
         std::mem::take(&mut self.pending_live_docs)
     }
 
@@ -3794,21 +3810,12 @@ impl SystemOne {
             if self.unreadable_governing.contains_key(&key) {
                 continue;
             }
-            let mut loaded_raw: Option<Arc<[u8]>> = None;
             if !self.pages.contains_key(&key) {
                 let Some(retained) = view.retained_governing_document(&version) else {
                     continue;
                 };
                 let load = crate::corpus::blob_read(&self.bodies);
                 let document = Document::from_retained(retained, load);
-                if let Ok(doc) = &document {
-                    if self.documents.live_enabled
-                        && !self.documents.has_shard(&key)
-                        && !self.queued_live_docs.contains(&key)
-                    {
-                        loaded_raw = Some(Arc::from(doc.bytes()));
-                    }
-                }
                 let read = match &document {
                     Ok(document) => SourceText::read(document).map_err(|why| format!("{why}")),
                     Err(why) => Err(why.clone()),
@@ -3833,18 +3840,15 @@ impl SystemOne {
                 && !self.documents.has_shard(&key)
                 && self.queued_live_docs.insert(key)
             {
-                let raw = match loaded_raw {
-                    Some(bytes) => Some(bytes),
-                    None => view.retained_governing_document(&version).and_then(|retained| {
-                        let load = crate::corpus::blob_read(&self.bodies);
-                        match Document::from_retained(retained, load) {
-                            Ok(doc) => Some(Arc::from(doc.bytes())),
-                            Err(_) => None,
-                        }
-                    }),
-                };
-                if let Some(raw_bytes) = raw {
-                    self.pending_live_docs.push((key, raw_bytes));
+                if let Some(pages) = self.pages.get(&key) {
+                    if !pages.is_empty() {
+                        let shared_pages: Vec<(usize, String, Arc<str>)> = pages
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, (layer, text))| (idx + 1, layer.clone(), Arc::clone(text)))
+                            .collect();
+                        self.pending_live_docs.push((key, shared_pages));
+                    }
                 }
             }
             if let Some(rows) = self.documents.bound.get(&key) {
@@ -4017,7 +4021,7 @@ impl SystemOne {
             None => {
                 if let Some(version) = self.live_weigh_version.clone() {
                     let listed = &self.listings[&claim];
-                    let bodies = listed.bodies();
+                    let bodies = listed.shared_bodies();
                     let alternatives = programs
                         .iter()
                         .map(|g| listed.edges(g))

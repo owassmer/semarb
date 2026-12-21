@@ -33,7 +33,7 @@ use crate::processor::{self, Labels, Processor};
 use crate::safetensors::{file_digest, hex};
 use crate::semantic::egraph::ClaimKey;
 use crate::semantic::graph::{BindingTarget, ByteSpan, TypedEdge};
-use crate::semantic::live::{PendingLiveWeigh, Weigh};
+use crate::semantic::live::{PendingLiveDoc, PendingLiveWeigh, Weigh};
 use crate::semantic::observed::Candidates;
 use crate::source_text::{PassageText, SourceText};
 
@@ -229,6 +229,52 @@ impl LiveNativeReader {
             .map_err(|e| format!("{e:?}"))?;
         let source = SourceText::read(&doc).map_err(|e| e.to_string())?;
         self.read_source_text_interruptible(document, &source, abort)
+    }
+
+    /// Extract spans and relations from ONE already-decoded UTF-8 page, enabling per-page
+    /// round-robin yielding on multi-page PDFs without re-running `pdf_extract`.
+    #[allow(clippy::too_many_arguments)]
+    fn read_single_page_interruptible(
+        &self,
+        document: [u8; 32],
+        page_num: usize,
+        layer: &str,
+        text: &Arc<str>,
+        abort: &AtomicBool,
+        out_spans: &mut Vec<DocumentSpan>,
+        out_links: &mut Vec<DocumentEvidence>,
+        out_candidates: &mut Candidates,
+    ) -> Result<(), String> {
+        if abort.load(Ordering::Acquire) {
+            return Err("live reader aborted during shutdown".into());
+        }
+        if text.trim().is_empty() {
+            return Ok(());
+        }
+        let doc = Document::field(b"page", layer.as_bytes(), Arc::from(text.as_bytes()))
+            .map_err(|e| format!("{e:?}"))?;
+        let source = SourceText::read(&doc).map_err(|e| e.to_string())?;
+        let first_span = out_spans.len();
+        self.extract_clause(
+            document,
+            &source,
+            1,
+            layer,
+            0..text.len(),
+            abort,
+            out_spans,
+            out_links,
+        )?;
+        for span in &mut out_spans[first_span..] {
+            span.page = page_num;
+        }
+        for link in out_links.iter_mut().rev() {
+            if link.layer == layer && link.page == 1 && page_num != 1 {
+                link.page = page_num;
+            }
+        }
+        out_candidates.add_layer(text, out_spans[first_span..].iter().map(|s| s.bytes.range()));
+        Ok(())
     }
 
     /// Run live zero-decode span + relation extraction over an already-decoded [`SourceText`],
@@ -505,18 +551,25 @@ impl LiveNativeReader {
         Ok(())
     }
 
-    /// Run live zero-decode symmetrized canonical partition classification on inline governing text.
+    /// Run live zero-decode length-safe symmetrized canonical partition classification on inline
+    /// governing text (chunking cleanly on `processor::Error::Length` with zero context-window refusal).
     pub fn classify_inline_text(&self, text: &str) -> Result<Arc<DocumentProposals>, String> {
+        let never = AtomicBool::new(false);
+        self.classify_inline_text_interruptible(text, &never)
+    }
+
+    fn classify_inline_text_interruptible(
+        &self,
+        text: &str,
+        abort: &AtomicBool,
+    ) -> Result<Arc<DocumentProposals>, String> {
         let key = sha256_bytes(text.as_bytes());
         let mut classifications = Vec::with_capacity(self.partitions.len());
         let mut candidates = Candidates::default();
         for (task, opts) in &self.partitions {
             let opt_refs: Vec<(&str, Option<&str>)> =
                 opts.iter().map(|o| (o.as_str(), None)).collect();
-            let scored = self
-                .classifier
-                .classify_symmetrized(&self.processor, &self.encoder, text, task, None, &opt_refs)
-                .map_err(|e| e.to_string())?;
+            let scored = self.classify_chunked_interruptible(text, task, &opt_refs, abort)?;
             let options: Vec<(String, u32)> = scored
                 .into_iter()
                 .map(|(name, logit)| (name, logit.to_bits()))
@@ -555,6 +608,16 @@ impl LiveNativeReader {
         left_text: &str,
         right_text: &str,
     ) -> Result<CrossVenueScore, String> {
+        let never = AtomicBool::new(false);
+        self.score_cross_venue_pair_interruptible(left_text, right_text, &never)
+    }
+
+    fn score_cross_venue_pair_interruptible(
+        &self,
+        left_text: &str,
+        right_text: &str,
+        abort: &AtomicBool,
+    ) -> Result<CrossVenueScore, String> {
         let options: [(&str, Option<&str>); 3] = [
             ("entailment", None),
             ("contradiction", None),
@@ -562,10 +625,11 @@ impl LiveNativeReader {
         ];
         let score_dir = |premise: &str, hypothesis: &str| -> Result<[f32; 3], String> {
             let combined = format!("Premise: {premise}\nHypothesis: {hypothesis}");
-            let rows = self.classify_chunked(
+            let rows = self.classify_chunked_interruptible(
                 &combined,
                 "natural language inference",
                 &options,
+                abort,
             )?;
             if rows.len() != options.len() {
                 return Err("cross-venue NLI partition returned unexpected option count".into());
@@ -628,19 +692,29 @@ impl LiveNativeReader {
         })
     }
 
-    /// Length-safe zero-decode symmetrized classification: automatically halves arbitrarily long
-    /// governing texts cleanly at newline/whitespace boundaries on `processor::Error::Length` and
-    /// averages finite option logits across chunks (zero context-window refusals on multi-page PDFs).
-    fn classify_chunked(
+    /// Length-safe interruptible zero-decode symmetrized classification: automatically halves
+    /// arbitrarily long governing texts cleanly at newline/whitespace boundaries on
+    /// `processor::Error::Length`, checks `abort` before every chunk, and averages finite option
+    /// logits across chunks (zero context-window refusals and instant shutdown).
+    fn classify_chunked_interruptible(
         &self,
         text: &str,
         task: &str,
         options: &[(&str, Option<&str>)],
+        abort: &AtomicBool,
     ) -> Result<Vec<(String, f32)>, String> {
         let mut sums = vec![0.0f64; options.len()];
         let mut chunks: u32 = 0;
         let mut names: Vec<String> = Vec::new();
-        self.accumulate_classify_chunks(text, task, options, &mut sums, &mut chunks, &mut names)?;
+        self.accumulate_classify_chunks(
+            text,
+            task,
+            options,
+            abort,
+            &mut sums,
+            &mut chunks,
+            &mut names,
+        )?;
         if chunks == 0 {
             return Err("empty text for classification".into());
         }
@@ -652,15 +726,20 @@ impl LiveNativeReader {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn accumulate_classify_chunks(
         &self,
         text: &str,
         task: &str,
         options: &[(&str, Option<&str>)],
+        abort: &AtomicBool,
         sums: &mut [f64],
         chunks: &mut u32,
         names: &mut Vec<String>,
     ) -> Result<(), String> {
+        if abort.load(Ordering::Acquire) {
+            return Err("live reader aborted during shutdown".into());
+        }
         if text.trim().is_empty() {
             return Ok(());
         }
@@ -691,20 +770,49 @@ impl LiveNativeReader {
                 if split == 0 || split >= text.len() {
                     return Err("classification prompt exceeds encoder capacity".into());
                 }
-                self.accumulate_classify_chunks(&text[..split], task, options, sums, chunks, names)?;
-                self.accumulate_classify_chunks(&text[split..], task, options, sums, chunks, names)
+                self.accumulate_classify_chunks(
+                    &text[..split],
+                    task,
+                    options,
+                    abort,
+                    sums,
+                    chunks,
+                    names,
+                )?;
+                self.accumulate_classify_chunks(
+                    &text[split..],
+                    task,
+                    options,
+                    abort,
+                    sums,
+                    chunks,
+                    names,
+                )
             }
             Err(err) => Err(err.to_string()),
         }
     }
 
-    /// Weigh competing candidate payout programs for [`GlinerWeigh`] or async [`AsyncLiveReader`]
-    /// via length-safe GLiNER2.5 symmetrized classification, returning strictly positive softmax
-    /// probabilities summing to `1.0`.
+    /// Weigh competing candidate payout programs for [`GlinerWeigh`] via length-safe GLiNER2.5
+    /// symmetrized classification, returning strictly positive softmax probabilities summing to `1.0`.
     pub fn weigh_programs(
         &self,
         bodies: &BTreeMap<String, String>,
         alternatives: &[Vec<TypedEdge>],
+    ) -> Result<Vec<f32>, String> {
+        let shared: BTreeMap<String, Arc<str>> = bodies
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::from(v.as_str())))
+            .collect();
+        let never = AtomicBool::new(false);
+        self.weigh_programs_shared_interruptible(&shared, alternatives, &never)
+    }
+
+    fn weigh_programs_shared_interruptible(
+        &self,
+        bodies: &BTreeMap<String, Arc<str>>,
+        alternatives: &[Vec<TypedEdge>],
+        abort: &AtomicBool,
     ) -> Result<Vec<f32>, String> {
         if alternatives.is_empty() {
             return Err("no candidate programs to weigh".into());
@@ -712,12 +820,38 @@ impl LiveNativeReader {
         if alternatives.len() == 1 {
             return Ok(vec![1.0]);
         }
+        // Build compact context strictly from the governing layers actually cited by `alternatives`
+        // (falling back to all layers only if alternatives cite none), avoiding scoring irrelevant
+        // boilerplate PDF pages across 14k listings.
+        let mut cited_layers: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        let mut target_spans = Vec::new();
+        for edges in alternatives {
+            for edge in edges {
+                cited_layers.insert(edge.source_layer.as_str());
+                target_spans.clear();
+                edge.target.spans(&mut target_spans);
+                for (layer, _) in &target_spans {
+                    cited_layers.insert(*layer);
+                }
+            }
+        }
         let mut context = String::new();
-        for text in bodies.values() {
+        for (layer, text) in bodies {
+            if !cited_layers.is_empty() && !cited_layers.contains(layer.as_str()) {
+                continue;
+            }
             if !context.is_empty() {
                 context.push('\n');
             }
             context.push_str(text);
+        }
+        if context.trim().is_empty() {
+            for text in bodies.values() {
+                if !context.is_empty() {
+                    context.push('\n');
+                }
+                context.push_str(text);
+            }
         }
         let mut labels: Vec<String> = Vec::with_capacity(alternatives.len());
         let mut descs: Vec<String> = Vec::with_capacity(alternatives.len());
@@ -735,7 +869,7 @@ impl LiveNativeReader {
                         summary.push_str(slice);
                     }
                 }
-                append_binding_target(&edge.target, bodies, &mut summary);
+                append_binding_target_shared(&edge.target, bodies, &mut summary);
             }
             descs.push(summary);
         }
@@ -744,7 +878,12 @@ impl LiveNativeReader {
             .zip(&descs)
             .map(|(l, d)| (l.as_str(), (!d.is_empty()).then_some(d.as_str())))
             .collect();
-        let scored = self.classify_chunked(&context, "payout program reading", &option_refs)?;
+        let scored = self.classify_chunked_interruptible(
+            &context,
+            "payout program reading",
+            &option_refs,
+            abort,
+        )?;
         let mut max_logit = f32::NEG_INFINITY;
         for &(_, v) in &scored {
             if !v.is_finite() {
@@ -828,9 +967,9 @@ fn f64_to_f32_finite(v: f64) -> Result<f32, String> {
     Ok(out)
 }
 
-fn append_binding_target(
+fn append_binding_target_shared(
     target: &BindingTarget,
-    bodies: &BTreeMap<String, String>,
+    bodies: &BTreeMap<String, Arc<str>>,
     out: &mut String,
 ) {
     match target {
@@ -853,7 +992,7 @@ fn append_binding_target(
             for (role, part) in parts {
                 out.push('(');
                 out.push_str(role);
-                append_binding_target(part, bodies, out);
+                append_binding_target_shared(part, bodies, out);
                 out.push(')');
             }
         }
@@ -901,17 +1040,15 @@ impl Weigh for GlinerWeigh {
 /// Work items dispatched non-blocking from `"one-view"` to `"one-view-s1-reader"`.
 #[derive(Clone)]
 pub enum LiveReadJob {
-    Document {
-        digest: [u8; 32],
-        raw_bytes: Arc<[u8]>,
-    },
+    /// Process ONE page step of an active or newly dequeued governing document (per-page yield).
+    DocumentStep,
     Inline {
         digest: [u8; 32],
         text: String,
     },
     WeighPrograms {
         key: String,
-        bodies: BTreeMap<String, String>,
+        bodies: BTreeMap<String, Arc<str>>,
         alternatives: Vec<Vec<TypedEdge>>,
     },
     IndexListing {
@@ -991,16 +1128,26 @@ struct EmbeddedListing {
     vec: Vec<f32>,
 }
 
+struct ActiveDocument {
+    digest: [u8; 32],
+    pages: Vec<(usize, String, Arc<str>)>,
+    next_idx: usize,
+    spans: Vec<DocumentSpan>,
+    links: Vec<DocumentEvidence>,
+    candidates: Candidates,
+}
+
 /// Non-dropping fair multi-lane work queue for `"one-view-s1-reader"` (`ACCEPTANCE.md` Meta-Law #3 & B3):
 /// - `removals` always drain immediately in O(1) before any neural work.
-/// - The 4 neural lanes (`Document`, `WeighPrograms`, `Inline`, `CrossVenue[settled -> active]`)
+/// - The 4 neural lanes (`Document (1 page)`, `WeighPrograms`, `Inline`, `CrossVenue[settled -> active]`)
 ///   interleave round-robin (`lane_cursor`), and within `CrossVenue` registries interleave
-///   round-robin so no burst of 14k weighs, 12k inlines, 50-page PDFs, or 79k Kalshi listings can
+///   round-robin so no burst of 50-page PDFs, 14k weighs, 12k inlines, or 79k Kalshi listings can
 ///   ever starve any other lane or venue on boot.
 #[derive(Default)]
 struct WorkQueue {
     removals: VecDeque<ClaimKey>,
-    docs: VecDeque<([u8; 32], Arc<[u8]>)>,
+    docs: VecDeque<PendingLiveDoc>,
+    has_active_doc: bool,
     weighs: VecDeque<PendingLiveWeigh>,
     inlines: VecDeque<([u8; 32], String)>,
     settled_by_registry: BTreeMap<String, VecDeque<(ClaimKey, String)>>,
@@ -1035,13 +1182,10 @@ impl WorkQueue {
     }
 
     fn pop_lane(&mut self, lane: usize) -> Option<LiveReadJob> {
-        // classified(wire_fact): four distinct live neural lanes (doc, weigh, inline, cross-venue)
+        // classified(wire_fact): four distinct live neural lanes (doc page, weigh, inline, cross-venue)
         const LANE_COUNT: usize = 4;
         match lane % LANE_COUNT {
-            0 => self
-                .docs
-                .pop_front()
-                .map(|(digest, raw_bytes)| LiveReadJob::Document { digest, raw_bytes }),
+            0 => (self.has_active_doc || !self.docs.is_empty()).then_some(LiveReadJob::DocumentStep),
             1 => self.weighs.pop_front().map(|(key, bodies, alternatives)| {
                 LiveReadJob::WeighPrograms {
                     key,
@@ -1183,56 +1327,121 @@ impl AsyncLiveReader {
                 let mut active_bank: BTreeMap<String, Vec<EmbeddedListing>> = BTreeMap::new();
                 let mut settled_bank: BTreeMap<String, VecDeque<EmbeddedListing>> = BTreeMap::new();
                 let mut scored_pairs: HashSet<(ClaimKey, ClaimKey)> = HashSet::new();
+                let mut active_doc: Option<ActiveDocument> = None;
+
+                let record_err = |lane: &str, err: &str| {
+                    if !worker_queue.abort_flag.load(Ordering::Acquire) {
+                        let prev = worker_counters.errors.fetch_add(1, Ordering::Relaxed);
+                        // classified(measured_machine): log first 10 live reader errors without flooding stderr
+                        const MAX_LOGGED_ERRORS: u64 = 10;
+                        if prev < MAX_LOGGED_ERRORS {
+                            eprintln!("semarb: live_reader {lane} error: {err}");
+                        }
+                    }
+                };
 
                 while let Some(job) = worker_queue.wait_pop() {
                     match job {
-                        LiveReadJob::Document { digest, raw_bytes } => {
-                            match worker_reader.read_document_bytes_interruptible(
-                                digest,
-                                raw_bytes,
-                                &worker_queue.abort_flag,
-                            ) {
-                                Ok(proposals) => {
-                                    worker_counters.docs_completed.fetch_add(1, Ordering::Relaxed);
-                                    let _ = res_tx.send(LiveReadResult::Document(proposals));
+                        LiveReadJob::DocumentStep => {
+                            if active_doc.is_none() {
+                                let next = {
+                                    let mut guard = worker_queue
+                                        .inner
+                                        .lock()
+                                        .expect("live reader queue poisoned");
+                                    let popped = guard.docs.pop_front();
+                                    guard.has_active_doc = popped.is_some();
+                                    popped
+                                };
+                                if let Some((digest, pages)) = next {
+                                    active_doc = Some(ActiveDocument {
+                                        digest,
+                                        pages,
+                                        next_idx: 0,
+                                        spans: Vec::new(),
+                                        links: Vec::new(),
+                                        candidates: Candidates::default(),
+                                    });
                                 }
-                                Err(err) => {
-                                    if !worker_queue.abort_flag.load(Ordering::Acquire) {
-                                        let prev = worker_counters
-                                            .errors
-                                            .fetch_add(1, Ordering::Relaxed);
-                                        // classified(measured_machine): log first 5 live reader errors without flooding stderr
-                                        const MAX_LOGGED_ERRORS: u64 = 5;
-                                        if prev < MAX_LOGGED_ERRORS {
-                                            eprintln!("semarb: live_reader doc error: {err}");
-                                        }
+                            }
+                            let Some(doc) = active_doc.as_mut() else {
+                                continue;
+                            };
+                            if doc.next_idx < doc.pages.len() {
+                                let (page_num, layer, text) = doc.pages[doc.next_idx].clone();
+                                doc.next_idx += 1;
+                                if let Err(err) = worker_reader.read_single_page_interruptible(
+                                    doc.digest,
+                                    page_num,
+                                    &layer,
+                                    &text,
+                                    &worker_queue.abort_flag,
+                                    &mut doc.spans,
+                                    &mut doc.links,
+                                    &mut doc.candidates,
+                                ) {
+                                    record_err("doc", &err);
+                                    active_doc = None;
+                                    let mut guard = worker_queue
+                                        .inner
+                                        .lock()
+                                        .expect("live reader queue poisoned");
+                                    guard.has_active_doc = false;
+                                    continue;
+                                }
+                            }
+                            if active_doc
+                                .as_ref()
+                                .is_some_and(|d| d.next_idx >= d.pages.len())
+                            {
+                                if let Some(done) = active_doc.take() {
+                                    {
+                                        let mut guard = worker_queue
+                                            .inner
+                                            .lock()
+                                            .expect("live reader queue poisoned");
+                                        guard.has_active_doc = false;
                                     }
+                                    worker_counters.docs_completed.fetch_add(1, Ordering::Relaxed);
+                                    let _ = res_tx.send(LiveReadResult::Document(Arc::new(
+                                        DocumentProposals {
+                                            digest: done.digest,
+                                            spans: done.spans,
+                                            links: done.links,
+                                            classifications: Vec::new(),
+                                            candidates: done.candidates,
+                                        },
+                                    )));
                                 }
                             }
                         }
                         LiveReadJob::Inline { text, .. } => {
-                            match worker_reader.classify_inline_text(&text) {
+                            match worker_reader
+                                .classify_inline_text_interruptible(&text, &worker_queue.abort_flag)
+                            {
                                 Ok(proposals) => {
-                                    worker_counters.inlines_completed.fetch_add(1, Ordering::Relaxed);
+                                    worker_counters
+                                        .inlines_completed
+                                        .fetch_add(1, Ordering::Relaxed);
                                     let _ = res_tx.send(LiveReadResult::Inline(proposals));
                                 }
-                                Err(_) => {
-                                    worker_counters.errors.fetch_add(1, Ordering::Relaxed);
-                                }
+                                Err(err) => record_err("inline", &err),
                             }
                         }
                         LiveReadJob::WeighPrograms {
                             key,
                             bodies,
                             alternatives,
-                        } => match worker_reader.weigh_programs(&bodies, &alternatives) {
+                        } => match worker_reader.weigh_programs_shared_interruptible(
+                            &bodies,
+                            &alternatives,
+                            &worker_queue.abort_flag,
+                        ) {
                             Ok(probs) => {
                                 worker_counters.weighs_completed.fetch_add(1, Ordering::Relaxed);
                                 let _ = res_tx.send(LiveReadResult::Weighed { key, probs });
                             }
-                            Err(_) => {
-                                worker_counters.errors.fetch_add(1, Ordering::Relaxed);
-                            }
+                            Err(err) => record_err("weigh", &err),
                         },
                         LiveReadJob::IndexListing {
                             claim,
@@ -1241,8 +1450,8 @@ impl AsyncLiveReader {
                         } => {
                             let vec = match worker_reader.embed_text(&text) {
                                 Ok(v) => v,
-                                Err(_) => {
-                                    worker_counters.errors.fetch_add(1, Ordering::Relaxed);
+                                Err(err) => {
+                                    record_err("embed", &err);
                                     continue;
                                 }
                             };
@@ -1300,6 +1509,9 @@ impl AsyncLiveReader {
                                 });
                             }
                             for (peer_claim, peer_text) in neighbors {
+                                if worker_queue.abort_flag.load(Ordering::Acquire) {
+                                    break;
+                                }
                                 let (left, right, left_text, right_text) = if claim <= peer_claim {
                                     (claim.clone(), peer_claim, text.as_str(), peer_text.as_str())
                                 } else {
@@ -1308,7 +1520,11 @@ impl AsyncLiveReader {
                                 if !scored_pairs.insert((left.clone(), right.clone())) {
                                     continue;
                                 }
-                                match worker_reader.score_cross_venue_pair(left_text, right_text) {
+                                match worker_reader.score_cross_venue_pair_interruptible(
+                                    left_text,
+                                    right_text,
+                                    &worker_queue.abort_flag,
+                                ) {
                                     Ok(score) => {
                                         worker_counters.pairs_scored.fetch_add(1, Ordering::Relaxed);
                                         if score.relation != CrossVenueRelation::Distinct {
@@ -1323,9 +1539,7 @@ impl AsyncLiveReader {
                                             reader_version: worker_reader.version().to_owned(),
                                         });
                                     }
-                                    Err(_) => {
-                                        worker_counters.errors.fetch_add(1, Ordering::Relaxed);
-                                    }
+                                    Err(err) => record_err("pair", &err),
                                 }
                             }
                         }
@@ -1360,12 +1574,16 @@ impl AsyncLiveReader {
         self.reader.version()
     }
 
-    pub fn enqueue_document(&mut self, digest: [u8; 32], raw_bytes: Arc<[u8]>) -> bool {
+    pub fn enqueue_document(
+        &mut self,
+        digest: [u8; 32],
+        pages: Vec<(usize, String, Arc<str>)>,
+    ) -> bool {
         if !self.seen.insert(JobKey::Doc(digest)) {
             return false;
         }
         let mut guard = self.queue.inner.lock().expect("live reader queue poisoned");
-        guard.docs.push_back((digest, raw_bytes));
+        guard.docs.push_back((digest, pages));
         drop(guard);
         self.queue.ready.notify_one();
         self.docs_queued += 1;
@@ -1387,7 +1605,7 @@ impl AsyncLiveReader {
     pub fn enqueue_weigh(
         &mut self,
         key: String,
-        bodies: BTreeMap<String, String>,
+        bodies: BTreeMap<String, Arc<str>>,
         alternatives: Vec<Vec<TypedEdge>>,
     ) -> bool {
         if !self.seen.insert(JobKey::Weigh(key.clone())) {
@@ -1662,14 +1880,20 @@ mod tests {
             "PMUS settled 0".to_owned(),
             true,
         );
-        q.docs.push_back(([7u8; 32], Arc::from(&b"unseen pdf"[..])));
+        q.docs.push_back((
+            [7u8; 32],
+            vec![(1, "layer1".to_owned(), Arc::from("unseen pdf page 1"))],
+        ));
         q.inlines.push_back(([8u8; 32], "inline clause".to_owned()));
         q.weighs
             .push_back(("w-0".to_owned(), BTreeMap::new(), Vec::new()));
 
-        // Fair multi-lane round-robin: Document -> WeighPrograms -> Inline -> CrossVenue (settled first),
-        // so 14k weighs or 12k inlines never starve cross-venue discovery or unseen PDFs.
-        assert!(matches!(q.pop_next(), Some(LiveReadJob::Document { .. })));
+        // Fair multi-lane round-robin: DocumentStep (1 page) -> WeighPrograms -> Inline ->
+        // CrossVenue (settled first), so 50-page PDFs, 14k weighs, or 12k inlines never starve
+        // cross-venue discovery.
+        assert!(matches!(q.pop_next(), Some(LiveReadJob::DocumentStep)));
+        // Simulate worker consuming the 1-page doc before next cycle.
+        let _ = q.docs.pop_front();
         assert!(matches!(
             q.pop_next(),
             Some(LiveReadJob::WeighPrograms { .. })

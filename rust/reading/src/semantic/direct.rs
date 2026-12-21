@@ -206,8 +206,8 @@ impl DirectSystemOne {
         let Some(reader) = self.live_reader.as_mut() else {
             return;
         };
-        for (digest, raw_bytes) in self.one.take_pending_live_docs() {
-            let _ = reader.enqueue_document(digest, raw_bytes);
+        for (digest, pages) in self.one.take_pending_live_docs() {
+            let _ = reader.enqueue_document(digest, pages);
         }
         for (digest, text) in self.one.take_pending_live_inlines() {
             let _ = reader.enqueue_inline(digest, text);
