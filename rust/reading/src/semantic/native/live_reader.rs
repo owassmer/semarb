@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -214,11 +214,21 @@ impl LiveNativeReader {
         document: [u8; 32],
         raw_bytes: Arc<[u8]>,
     ) -> Result<Arc<DocumentProposals>, String> {
+        let never = AtomicBool::new(false);
+        self.read_document_bytes_interruptible(document, raw_bytes, &never)
+    }
+
+    fn read_document_bytes_interruptible(
+        &self,
+        document: [u8; 32],
+        raw_bytes: Arc<[u8]>,
+        abort: &AtomicBool,
+    ) -> Result<Arc<DocumentProposals>, String> {
         let key_hex = hex(&document);
         let doc = Document::field(b"document", key_hex.as_bytes(), raw_bytes)
             .map_err(|e| format!("{e:?}"))?;
         let source = SourceText::read(&doc).map_err(|e| e.to_string())?;
-        self.read_source_text(document, &source)
+        self.read_source_text_interruptible(document, &source, abort)
     }
 
     /// Run live zero-decode span + relation extraction over an already-decoded [`SourceText`],
@@ -229,10 +239,23 @@ impl LiveNativeReader {
         document: [u8; 32],
         source: &SourceText<'_>,
     ) -> Result<Arc<DocumentProposals>, String> {
+        let never = AtomicBool::new(false);
+        self.read_source_text_interruptible(document, source, &never)
+    }
+
+    fn read_source_text_interruptible(
+        &self,
+        document: [u8; 32],
+        source: &SourceText<'_>,
+        abort: &AtomicBool,
+    ) -> Result<Arc<DocumentProposals>, String> {
         let mut spans = Vec::new();
         let mut links = Vec::new();
         let mut candidates = Candidates::default();
         for page in 1..=source.page_count() {
+            if abort.load(Ordering::Acquire) {
+                return Err("live reader aborted during shutdown".into());
+            }
             let Some(text) = source.page(page) else {
                 continue;
             };
@@ -247,6 +270,7 @@ impl LiveNativeReader {
                 page,
                 &layer,
                 0..text.len(),
+                abort,
                 &mut spans,
                 &mut links,
             )?;
@@ -311,9 +335,13 @@ impl LiveNativeReader {
         page: usize,
         layer: &str,
         range: std::ops::Range<usize>,
+        abort: &AtomicBool,
         out_spans: &mut Vec<DocumentSpan>,
         out_links: &mut Vec<DocumentEvidence>,
     ) -> Result<(), String> {
+        if abort.load(Ordering::Acquire) {
+            return Err("live reader aborted during shutdown".into());
+        }
         let clause = source
             .cite(page, range.clone())
             .map_err(|e| format!("{e:?}"))?;
@@ -344,8 +372,26 @@ impl LiveNativeReader {
                 return Err("prompt exceeds encoder capacity".into());
             }
             let mid = range.start + split;
-            self.extract_clause(document, source, page, layer, range.start..mid, out_spans, out_links)?;
-            return self.extract_clause(document, source, page, layer, mid..range.end, out_spans, out_links);
+            self.extract_clause(
+                document,
+                source,
+                page,
+                layer,
+                range.start..mid,
+                abort,
+                out_spans,
+                out_links,
+            )?;
+            return self.extract_clause(
+                document,
+                source,
+                page,
+                layer,
+                mid..range.end,
+                abort,
+                out_spans,
+                out_links,
+            );
         }
 
         let reader = Reader {
@@ -403,6 +449,9 @@ impl LiveNativeReader {
         let quoted: Arc<str> = Arc::from(text);
         let citation = hex(&sha256_bytes(text.as_bytes()));
         for (spec_idx, spec) in self.role_specs.iter().enumerate() {
+            if abort.load(Ordering::Acquire) {
+                return Err("live reader aborted during shutdown".into());
+            }
             let mut pairs = Vec::new();
             let mut scores = Vec::new();
             for (head_addr, head_scores) in operands.iter().filter(|(_, s)| s[spec.head] > 0.0) {
@@ -942,15 +991,12 @@ struct EmbeddedListing {
     vec: Vec<f32>,
 }
 
-/// Non-dropping priority work queue for `"one-view-s1-reader"` (`ACCEPTANCE.md` Meta-Law #3 & B3):
-/// 1. `removals` (immediate eviction of ended active listings so zero compute is wasted on dead markets)
-/// 2. `docs` (unseen governing PDFs/rulebooks — never dropped)
-/// 3. `weighs` (competing multi-program readings — never dropped)
-/// 4. `inlines` (unseen inline governing texts — never dropped)
-/// 5. `settled_by_registry` (round-robin settled calibration listings so cross-venue empirical
-///    `(resolved_pairs, disagreements)` calibrates on boot with zero outcome leakage)
-/// 6. `active_by_registry` (round-robin active listings across registries so no single venue's
-///    initial REST burst can starve another venue from cross-venue discovery)
+/// Non-dropping fair multi-lane work queue for `"one-view-s1-reader"` (`ACCEPTANCE.md` Meta-Law #3 & B3):
+/// - `removals` always drain immediately in O(1) before any neural work.
+/// - The 4 neural lanes (`Document`, `WeighPrograms`, `Inline`, `CrossVenue[settled -> active]`)
+///   interleave round-robin (`lane_cursor`), and within `CrossVenue` registries interleave
+///   round-robin so no burst of 14k weighs, 12k inlines, 50-page PDFs, or 79k Kalshi listings can
+///   ever starve any other lane or venue on boot.
 #[derive(Default)]
 struct WorkQueue {
     removals: VecDeque<ClaimKey>,
@@ -961,9 +1007,10 @@ struct WorkQueue {
     settled_cursor: usize,
     active_by_registry: BTreeMap<String, VecDeque<(ClaimKey, String)>>,
     active_cursor: usize,
+    lane_cursor: usize,
     /// Drain all queued work then exit (set by `flush_and_drain`).
     draining: bool,
-    /// Abort immediately after current item (set by `Drop` for sub-100ms live shutdown).
+    /// Abort immediately after current chunk (set by `Drop` for sub-second live shutdown).
     abort: bool,
 }
 
@@ -987,40 +1034,59 @@ impl WorkQueue {
         item
     }
 
+    fn pop_lane(&mut self, lane: usize) -> Option<LiveReadJob> {
+        // classified(wire_fact): four distinct live neural lanes (doc, weigh, inline, cross-venue)
+        const LANE_COUNT: usize = 4;
+        match lane % LANE_COUNT {
+            0 => self
+                .docs
+                .pop_front()
+                .map(|(digest, raw_bytes)| LiveReadJob::Document { digest, raw_bytes }),
+            1 => self.weighs.pop_front().map(|(key, bodies, alternatives)| {
+                LiveReadJob::WeighPrograms {
+                    key,
+                    bodies,
+                    alternatives,
+                }
+            }),
+            // classified(wire_fact): lane index 2 = inline canonical partition classification
+            2 => self
+                .inlines
+                .pop_front()
+                .map(|(digest, text)| LiveReadJob::Inline { digest, text }),
+            _ => {
+                if let Some((claim, text)) =
+                    Self::pop_round_robin(&mut self.settled_by_registry, &mut self.settled_cursor)
+                {
+                    return Some(LiveReadJob::IndexListing {
+                        claim,
+                        text,
+                        settled: true,
+                    });
+                }
+                Self::pop_round_robin(&mut self.active_by_registry, &mut self.active_cursor).map(
+                    |(claim, text)| LiveReadJob::IndexListing {
+                        claim,
+                        text,
+                        settled: false,
+                    },
+                )
+            }
+        }
+    }
+
     fn pop_next(&mut self) -> Option<LiveReadJob> {
         if let Some(claim) = self.removals.pop_front() {
             return Some(LiveReadJob::RemoveListing { claim });
         }
-        if let Some((digest, raw_bytes)) = self.docs.pop_front() {
-            return Some(LiveReadJob::Document { digest, raw_bytes });
-        }
-        if let Some((key, bodies, alternatives)) = self.weighs.pop_front() {
-            return Some(LiveReadJob::WeighPrograms {
-                key,
-                bodies,
-                alternatives,
-            });
-        }
-        if let Some((digest, text)) = self.inlines.pop_front() {
-            return Some(LiveReadJob::Inline { digest, text });
-        }
-        if let Some((claim, text)) =
-            Self::pop_round_robin(&mut self.settled_by_registry, &mut self.settled_cursor)
-        {
-            return Some(LiveReadJob::IndexListing {
-                claim,
-                text,
-                settled: true,
-            });
-        }
-        if let Some((claim, text)) =
-            Self::pop_round_robin(&mut self.active_by_registry, &mut self.active_cursor)
-        {
-            return Some(LiveReadJob::IndexListing {
-                claim,
-                text,
-                settled: false,
-            });
+        // classified(wire_fact): four distinct live neural lanes interleaved round-robin
+        const LANE_COUNT: usize = 4;
+        for offset in 0..LANE_COUNT {
+            let lane = (self.lane_cursor + offset) % LANE_COUNT;
+            if let Some(job) = self.pop_lane(lane) {
+                self.lane_cursor = (lane + 1) % LANE_COUNT;
+                return Some(job);
+            }
         }
         None
     }
@@ -1053,6 +1119,7 @@ impl WorkQueue {
 struct SharedQueue {
     inner: Mutex<WorkQueue>,
     ready: Condvar,
+    abort_flag: AtomicBool,
 }
 
 impl SharedQueue {
@@ -1060,13 +1127,14 @@ impl SharedQueue {
         Arc::new(Self {
             inner: Mutex::new(WorkQueue::default()),
             ready: Condvar::new(),
+            abort_flag: AtomicBool::new(false),
         })
     }
 
     fn wait_pop(&self) -> Option<LiveReadJob> {
         let mut guard = self.inner.lock().expect("live reader queue poisoned");
         loop {
-            if guard.abort {
+            if guard.abort || self.abort_flag.load(Ordering::Acquire) {
                 return None;
             }
             if let Some(job) = guard.pop_next() {
@@ -1119,13 +1187,26 @@ impl AsyncLiveReader {
                 while let Some(job) = worker_queue.wait_pop() {
                     match job {
                         LiveReadJob::Document { digest, raw_bytes } => {
-                            match worker_reader.read_document_bytes(digest, raw_bytes) {
+                            match worker_reader.read_document_bytes_interruptible(
+                                digest,
+                                raw_bytes,
+                                &worker_queue.abort_flag,
+                            ) {
                                 Ok(proposals) => {
                                     worker_counters.docs_completed.fetch_add(1, Ordering::Relaxed);
                                     let _ = res_tx.send(LiveReadResult::Document(proposals));
                                 }
-                                Err(_) => {
-                                    worker_counters.errors.fetch_add(1, Ordering::Relaxed);
+                                Err(err) => {
+                                    if !worker_queue.abort_flag.load(Ordering::Acquire) {
+                                        let prev = worker_counters
+                                            .errors
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        // classified(measured_machine): log first 5 live reader errors without flooding stderr
+                                        const MAX_LOGGED_ERRORS: u64 = 5;
+                                        if prev < MAX_LOGGED_ERRORS {
+                                            eprintln!("semarb: live_reader doc error: {err}");
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1376,6 +1457,7 @@ impl AsyncLiveReader {
 
 impl Drop for AsyncLiveReader {
     fn drop(&mut self) {
+        self.queue.abort_flag.store(true, Ordering::Release);
         {
             let mut guard = self.queue.inner.lock().expect("live reader queue poisoned");
             guard.abort = true;
@@ -1581,15 +1663,23 @@ mod tests {
             true,
         );
         q.docs.push_back(([7u8; 32], Arc::from(&b"unseen pdf"[..])));
+        q.inlines.push_back(([8u8; 32], "inline clause".to_owned()));
+        q.weighs
+            .push_back(("w-0".to_owned(), BTreeMap::new(), Vec::new()));
 
-        // Priority 1: unseen PDF runs strictly ahead of all 1,000 queued listings (never dropped!).
+        // Fair multi-lane round-robin: Document -> WeighPrograms -> Inline -> CrossVenue (settled first),
+        // so 14k weighs or 12k inlines never starve cross-venue discovery or unseen PDFs.
         assert!(matches!(q.pop_next(), Some(LiveReadJob::Document { .. })));
-        // Priority 2: settled calibration listing runs before active listings.
+        assert!(matches!(
+            q.pop_next(),
+            Some(LiveReadJob::WeighPrograms { .. })
+        ));
+        assert!(matches!(q.pop_next(), Some(LiveReadJob::Inline { .. })));
         assert!(matches!(
             q.pop_next(),
             Some(LiveReadJob::IndexListing { settled: true, .. })
         ));
-        // Priority 3: active listings alternate across registries (Kalshi then PMUS, zero starvation!).
+        // Active listings alternate across registries (Kalshi then PMUS, zero starvation!).
         let Some(LiveReadJob::IndexListing { claim: c1, .. }) = q.pop_next() else {
             panic!("expected first active listing");
         };
