@@ -1026,20 +1026,26 @@ now: Option<u64>,
                             }
                         }
                     } else {
-                        let base_read = cold(origin, listing);
+                        let base_pricing = depth::Pricing::new(cold(origin, listing));
                         let Some(extra_ns) = parent_rtt else {
                             *refusals
                                 .entry("fill law: cold IOC missing latency or depletion rate".into())
                                 .or_default() += 1;
                             continue;
                         };
-                        let Some(decay) = base_read.delay_survival(extra_ns) else {
+                        let Some(decay) = base_pricing.read.delay_survival(extra_ns) else {
                             *refusals
                                 .entry("fill law: cold IOC missing latency or depletion rate".into())
                                 .or_default() += 1;
                             continue;
                         };
-                        estimated(cohort.siblings(local, IOC) * decay)
+                        let prior_base = match base_pricing.floors_grid_opt(conditions) {
+                            Some((lo, _, _)) if lo > 0 => {
+                                q_f64(&super::observation::grid_q(lo))
+                            }
+                            Some(_) | None => IOC,
+                        };
+                        estimated(cohort.siblings(local, prior_base) * decay)
                     }
                 } else if local.n == 0.0 && cohort.n == 0.0 {
                     if pure_cold {
@@ -1068,7 +1074,22 @@ now: Option<u64>,
                         }
                     }
                 } else {
-                    estimated(cohort.siblings(local, IOC))
+                    if pure_cold {
+                        flush_deferred_cold(&mut cold_orders, &cold_read, conditions, &mut laws, &mut refusals);
+                        pure_cold = false;
+                    }
+                    let mut direct;
+                    let read = if inputs.is_some() {
+                        cold_read.get_or_insert_with(|| depth::Pricing::new(cold(origin, listing)))
+                    } else {
+                        direct = depth::Pricing::new(cold(origin, listing));
+                        &mut direct
+                    };
+                    let prior_base = match read.floors_grid_opt(conditions) {
+                        Some((lo, _, _)) if lo > 0 => q_f64(&super::observation::grid_q(lo)),
+                        Some(_) | None => IOC,
+                    };
+                    estimated(cohort.siblings(local, prior_base))
                 }
             } else {
                 match reads.contact(leg, menu.at) {
@@ -1391,6 +1412,35 @@ mod tests {
         let graded = verify(&fills, &mut cache);
         assert!(bounds(&after) != bounds(&graded));
         assert!(bounds(&after) == bounds(&verify(&pinned, &mut cache)));
+        // Positive + adversarial control on a 60 s calm book: winning Fill #1 must NOT crash off
+        // the old hardcoded `IOC = 0.72` cliff (~0.51), while real missed fills pull it down cleanly.
+        let mut calm_fills = Fills::default();
+        let name = (leg.origin.clone(), leg.listing.clone());
+        let (stream_id, epoch) = books.clocks.continuity(&name).unwrap();
+        let now_ns = books.observed(&name).unwrap();
+        let listing_ag = exact::name::Agreement::of(exact::name::Scoped::of(&name.1.0, &name.1.1));
+        calm_fills.activity.publish(&name.0, &listing_ag, epoch, activity::Made {
+            stream_id, receipt: 0, monotonic_ns: now_ns - 60_000_000_000,
+        });
+        calm_fills.activity.publish(&name.0, &listing_ag, epoch, activity::Made {
+            stream_id, receipt: 1, monotonic_ns: now_ns,
+        });
+        let calm_cold = q_f64(&bounds(&price(&calm_fills, &mut FillIndex::default()))[0].1);
+        assert!(calm_cold > 0.95, "60 s calm book cold survival: {calm_cold}");
+        arrival(&mut calm_fills, &kind, true);
+        let calm_after = q_f64(&bounds(&price(&calm_fills, &mut FillIndex::default()))[0].1);
+        assert!(
+            calm_after > 0.90,
+            "first successful IOC fill on calm book must not crash to 0.72 cliff: got {calm_after}"
+        );
+        for _ in 0..5 {
+            arrival(&mut calm_fills, &kind, false);
+        }
+        let calm_missed = q_f64(&bounds(&price(&calm_fills, &mut FillIndex::default()))[0].1);
+        assert!(
+            calm_missed < 0.55,
+            "real missed fills must sharply reduce floor: before={calm_after}, after={calm_missed}"
+        );
         fills.replace_counts(Arc::default()).unwrap();
         assert!(bounds(&first) == bounds(&verify(&fills, &mut cache)));
     }

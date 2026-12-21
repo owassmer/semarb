@@ -565,6 +565,103 @@ pub(super) mod decision {
     }
 
     #[test]
+    fn zstar_multi_lot_realistic_edge_preserves_size_invariant_settlement_marginals() {
+        // Real live books have displayed depth >> 1 lot (e.g., 500 contracts vs 1-contract lot).
+        // `CredalSet::from_reads` must emit exact TV-ball settlement marginals (`filled: None`)
+        // so `P(paid = false) <= Q(T,F) + Q(F,F) + radius` transfers cleanly to 1-lot units.
+        let (mut scoped, mut bankroll, base_leg) = one_take(500);
+        let acct = bankroll.pools[0].account.clone();
+        // Set ask to 0.50 (50c) with 500-contract displayed depth and 1-contract lot size.
+        let menu = scoped.menus.remove(0);
+        let lot = menu.alternatives[1].lots[0].clone();
+        let mut auth_leg = base_leg.clone().in_account(&acct);
+        auth_leg.limit = q(50, 100);
+        let auth_take = Alternative::orders(
+            ActKind::Take,
+            vec![auth_leg.clone()],
+            vec![lot],
+            Vec::new(),
+        )
+        .unwrap();
+        let rebuilt = Menu::build(
+            menu.cut,
+            menu.at,
+            menu.now.clone(),
+            menu.chain,
+            bankroll.numeraire.clone(),
+            menu.domain.clone(),
+            menu.inventory.clone(),
+            Arc::new(Vec::new()),
+            vec![Alternative::hold(), auth_take],
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        scoped.menus.push(rebuilt);
+        bankroll.pools[0].available_cash = Q::from_u64(1_000);
+
+        // Causally isolated multi-lot `$Z^*$` order read (`quantity = 500 * lot`, `account = None`).
+        let mut zstar_order = OrderRef::of(&auth_leg);
+        zstar_order.account = None;
+        zstar_order.closing = false;
+
+        // Positive control: realistic +5c edge `(T,T)=0.50, (T,F)=0.40, (F,T)=0.05, (F,F)=0.05`,
+        // `radius=0.01` at `ask = 0.50`. With exact TV-ball marginal `P(Y=false) <= 0.46`,
+        // `EV >= 0.49*0.50 - 0.46*0.50 = +0.015 > 0` (net of Kalshi ~1.75c fee on 1ct, test
+        // +6c edge: (T,T)=0.52, (T,F)=0.38, (F,T)=0.05, (F,F)=0.05 => P(T,T)>=0.51, P(Y=F)<=0.44).
+        // Without the size-invariant settlement marginal, adversary sets P(T,T)=0.51, P(T,F)=0.49
+        // => gross EV = +0.01 < Kalshi taker fee (~0.0175), silently killing the trade!
+        let winning = JointRead {
+            cut: 1,
+            orders: vec![zstar_order.clone()],
+            cells: vec![
+                (vec![(true, true)], q(52, 100)),
+                (vec![(true, false)], q(38, 100)),
+                (vec![(false, true)], q(5, 100)),
+                (vec![(false, false)], q(5, 100)),
+            ],
+            radius: q(1, 100),
+        };
+        let win_laws = CredalSet::from_reads(&[winning], 1).unwrap();
+        let acted = super::super::joint::decide_priced(
+            &scoped,
+            &bankroll,
+            &win_laws,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            acted.decision.tier,
+            Some(Tier::CredalGrowth),
+            "realistic +7c multi-lot Z* edge must certify via size-invariant settlement marginals"
+        );
+        assert!(acted.decision.units[0].is_positive());
+
+        // Adversarial control: zero-edge read `(T,T)=0.45, (T,F)=0.45, (F,T)=0.05, (F,F)=0.05`
+        // at `ask = 0.50` must still refuse cleanly.
+        let flat = JointRead {
+            cut: 1,
+            orders: vec![zstar_order],
+            cells: vec![
+                (vec![(true, true)], q(45, 100)),
+                (vec![(true, false)], q(45, 100)),
+                (vec![(false, true)], q(5, 100)),
+                (vec![(false, false)], q(5, 100)),
+            ],
+            radius: q(1, 100),
+        };
+        let flat_laws = CredalSet::from_reads(&[flat], 1).unwrap();
+        let held = super::super::joint::decide_priced(
+            &scoped,
+            &bankroll,
+            &flat_laws,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(held.decision.tier.is_none());
+    }
+
+    #[test]
     fn passive_quote_coordinates_follow_the_admitted_batch() {
         let (scoped, _, _) = one_quote(10);
         let batch = &scoped.menus[0].alternatives;

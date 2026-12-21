@@ -402,7 +402,11 @@ impl CredalSet {
                 return Err("a read issued after the decision's cut".into());
             }
             read.validate()?;
+            let mut settlement_marginals: BTreeMap<Vec<bool>, Q> = BTreeMap::new();
             for (cell, mass) in &read.cells {
+                let paid_key: Vec<bool> = cell.iter().map(|&(_, paid)| paid).collect();
+                let entry = settlement_marginals.entry(paid_key).or_insert_with(Q::zero);
+                *entry = entry.add(mass);
                 let lower = mass.sub(&read.radius).max(&Q::zero());
                 let upper = mass.add(&read.radius).min(&Q::one());
                 if !lower.is_positive() && upper == Q::one() {
@@ -416,6 +420,31 @@ impl CredalSet {
                         .map(|(order, &(filled, paid))| Part {
                             order: order.clone(),
                             filled: Some(filled),
+                            paid: Some(paid),
+                        })
+                        .collect(),
+                    lower,
+                    upper,
+                });
+            }
+            // Exact Total-Variation ball settlement marginals `|P(Y = y) - Q(Y = y)| <= radius`
+            // (`filled: None` on every leg): strictly size-invariant across all `q <= order.quantity`,
+            // so multi-lot reads (`bound.quantity > lot_size`) retain exact upper bounds on losing
+            // outcomes instead of letting unfilled winning mass convert into filled losing mass.
+            for (paid_key, mass) in settlement_marginals {
+                let lower = mass.sub(&read.radius).max(&Q::zero());
+                let upper = mass.add(&read.radius).min(&Q::one());
+                if !lower.is_positive() && upper == Q::one() {
+                    continue;
+                }
+                laws.push(Law::Event {
+                    parts: read
+                        .orders
+                        .iter()
+                        .zip(&paid_key)
+                        .map(|(order, &paid)| Part {
+                            order: order.clone(),
+                            filled: None,
                             paid: Some(paid),
                         })
                         .collect(),
